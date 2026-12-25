@@ -168,6 +168,12 @@ static void f_glInit(js_State *J) {
         js_error(J, "Failed to initialize GLEW");
         return;
     }
+
+    // init glut
+    int num = 1;
+    char* strings[] = {"DOjS"};
+    char** string_ptr = strings;
+    glutInit(&num, string_ptr);
 #endif
 }
 

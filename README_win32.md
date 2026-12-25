@@ -1,7 +1,7 @@
 # Win32 version
 Since DOjS v1.13 it is possible to compile parts of DOjS for Win32 as well.
 It will create a native Win32 binary based on Allegro 4.3.3.1 and without any of the hardware support available for DOS.
-The EXE should run on Windows XP or newer.
+The EXE should run on Windows Vista or newer.
 
 The win32 version has the additional `-u` command line parameter which will switch DOjS to fullscreen when running.
 See the [common README](README.md) for command line parameters and more information.

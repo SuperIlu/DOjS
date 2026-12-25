@@ -22,6 +22,9 @@ The following functionality should work:
 - Vorbis
 - GIFAnim
 - Sockets
+- EXIF
+- MMSynth
+- TIFF
 
 Work in progress
 - OpenGL (DOjS segfaults when exiting)
@@ -43,6 +46,8 @@ sudo apt-get install \
 	libglfw3-dev \
 	libxxf86vm-dev \
 	libxpm-dev \
+	libexif-dev \
+	libtiff-dev \
 	libglew-dev
 ```
 

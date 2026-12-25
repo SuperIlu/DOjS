@@ -5,12 +5,12 @@ PDFGen
 <a href="https://www.buymeacoffee.com/EstIgnavus" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/default-orange.png" alt="Buy Me A Coffee" height="41" width="174"></a>
 
 Simple C PDF Creation/Generation library.
-All contained a single C-file with header and no external library dependencies.
+All contained in a single C-file with header and no external library dependencies.
 
 Useful for embedding into other programs that require rudimentary PDF output.
 
 Supports the following PDF features
-* Text of various fonts/sizes/colours/rotation
+* Text of various fonts/sizes/colours/rotation (including TrueType Fonts)
 * Primitive drawing elements
     * Lines
     * Rectangles
@@ -18,13 +18,23 @@ Supports the following PDF features
     * Polygons
     * Filled Polygons
     * Bezier curves
-* Bookmarks
-* Barcodes (Code-128 & Code-39)
+    * Circles / Ellipses
+    * Custom Paths
+* Bookmarks / Links
+* Barcodes
+    * Code-128A
+    * Code-39
+    * EAN-13
+    * UPC-A
+    * EAN-8
+    * UPC-E
+    * QR codes
 * Embedded images
-    * PPM/PGM (binary format only)
+    * PPM/PGM/PBM (binary & ASCII formats)
     * JPEG
     * PNG (Alpha Channels are not supported)
     * BMP
+* Password protected/encrypted output (RC4 40-bit)
 
 Example usage
 =============
@@ -62,8 +72,6 @@ Builds
 ======
 Build status: [![GitHub Actions](https://github.com/AndreRenaud/PDFGen/workflows/Build%20and%20Test/badge.svg)](https://github.com/AndreRenaud/PDFGen/actions)
 
-Appveyor status: [![Build status](https://ci.appveyor.com/api/projects/status/3qpsmr06xg5gx74j/branch/master?svg=true)](https://ci.appveyor.com/project/AndreRenaud/pdfgen/branch/master)
-
 Code Coverage: [![Coverage Status](https://coveralls.io/repos/github/AndreRenaud/PDFGen/badge.svg?branch=master)](https://coveralls.io/github/AndreRenaud/PDFGen?branch=master)
 
 Coverity scan: [![Coverity scan](https://scan.coverity.com/projects/11942/badge.svg)](https://scan.coverity.com/projects/andrerenaud-pdfgen)
@@ -71,3 +79,6 @@ Coverity scan: [![Coverity scan](https://scan.coverity.com/projects/11942/badge.
 Static Analysis
 ===============
 This is a code base that I use to test static analysis tools. As such the build system is quite a bit more complex than should be necessary for a project of this size.
+
+## Language Bindings
+- [RingPDFGen](https://github.com/ring-lang/ring/tree/master/extensions/ringpdfgen)

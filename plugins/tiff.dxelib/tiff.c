@@ -26,13 +26,13 @@ SOFTWARE.
 #include <string.h>
 
 #include "tiffio.h"
+#include "tiff.h"
 
 #include "DOjS.h"
 #include "bitmap.h"
+#include "dxetiff.h"
 
 #define NUM_CHANNELS 4  //!< always use RGBA
-
-void init_tiff(js_State *J);
 
 /**
  * @brief load from file system
@@ -41,15 +41,15 @@ void init_tiff(js_State *J);
  * @param pal pallette (is ignored)
  * @return BITMAP* or NULL if loading fails
  */
-static BITMAP *load_tiff(AL_CONST char *filename, RGB *pal) {
+static BITMAP* load_tiff(AL_CONST char* filename, RGB* pal) {
     ASSERT(filename);
 
-    TIFF *tif = TIFFOpen(filename, "r");
+    TIFF* tif = TIFFOpen(filename, "r");
     DEBUGF("TIFF = %p\n", tif);
     if (tif) {
         uint32_t w, h;
         size_t npixels;
-        uint32_t *raster;
+        uint32_t* raster;
 
         TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &w);
         TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &h);
@@ -57,7 +57,7 @@ static BITMAP *load_tiff(AL_CONST char *filename, RGB *pal) {
         DEBUGF("TIFF is %ldx%ld\n", w, h);
 
         // create bitmap
-        BITMAP *bm = create_bitmap_ex(32, w, h);
+        BITMAP* bm = create_bitmap_ex(32, w, h);
         if (!bm) {
             TIFFClose(tif);
             return NULL;
@@ -65,12 +65,12 @@ static BITMAP *load_tiff(AL_CONST char *filename, RGB *pal) {
         DEBUGF("bm = %p\n", bm);
 
         npixels = w * h;
-        raster = (uint32_t *)_TIFFmalloc(npixels * sizeof(uint32_t));
+        raster = (uint32_t*)_TIFFmalloc(npixels * sizeof(uint32_t));
         DEBUGF("raster = %p\n", raster);
         if (raster != NULL) {
             if (TIFFReadRGBAImage(tif, w, h, raster, 0)) {
                 // copy RGBA data in BITMAP
-                uint8_t *rgba = (uint8_t *)raster;
+                uint8_t* rgba = (uint8_t*)raster;
                 for (int y = 0; y < h; y++) {
                     unsigned int yIdx = (h - y) * NUM_CHANNELS * w;  // TIFF is loaded bottom up
                     for (int x = 0; x < w; x++) {
@@ -108,13 +108,9 @@ static BITMAP *load_tiff(AL_CONST char *filename, RGB *pal) {
  * @param fname file name
  * @return true for success, else false
  */
-#if LINUX == 1
-bool save_tiff(BITMAP *bm, const char *fname) {
-#else
-static bool save_tiff(BITMAP *bm, const char *fname) {
-#endif
+bool save_tiff(BITMAP* bm, const char* fname) {
     bool ret = false;
-    TIFF *out = TIFFOpen(fname, "w");
+    TIFF* out = TIFFOpen(fname, "w");
 
     if (!out) {
         return ret;
@@ -136,14 +132,14 @@ static bool save_tiff(BITMAP *bm, const char *fname) {
     // size_t linebytes = NUM_CHANNELS * bm->w;  // length in memory of one row of pixel in the image.
     // DEBUGF("linebytes=%ld, scanlinesize=%ld\n", linebytes, TIFFScanlineSize(out));
 
-    unsigned char *buf = (unsigned char *)_TIFFmalloc(TIFFScanlineSize(out));  // buffer used to store the row of pixel information for writing to file
+    unsigned char* buf = (unsigned char*)_TIFFmalloc(TIFFScanlineSize(out));  // buffer used to store the row of pixel information for writing to file
 
     // We set the strip size of the file to be size of one row of pixels
     TIFFSetField(out, TIFFTAG_ROWSPERSTRIP, TIFFDefaultStripSize(out, bm->w * NUM_CHANNELS));
 
     // Now writing image to the file one strip at a time
     for (uint32_t row = 0; row < bm->h; row++) {
-        uint8_t *ptr = buf;
+        uint8_t* ptr = buf;
         // int y = (bm->h - row - 1);
         int y = row;
         for (int x = 0; x < bm->w; x++) {
@@ -179,9 +175,9 @@ static bool save_tiff(BITMAP *bm, const char *fname) {
  *
  * @param J the JS context.
  */
-static void f_SaveTiffImage(js_State *J) {
-    BITMAP *bm = DOjS.current_bm;
-    const char *fname = js_tostring(J, 1);
+static void f_SaveTiffImage(js_State* J) {
+    BITMAP* bm = DOjS.current_bm;
+    const char* fname = js_tostring(J, 1);
 
     if (!save_tiff(bm, fname)) {
         js_error(J, "Can't save screen to TIFF file '%s'", fname);
@@ -195,9 +191,9 @@ static void f_SaveTiffImage(js_State *J) {
  *
  * @param J the JS context.
  */
-static void Bitmap_SaveTiffImage(js_State *J) {
-    BITMAP *bm = js_touserdata(J, 0, TAG_BITMAP);
-    const char *fname = js_tostring(J, 1);
+static void Bitmap_SaveTiffImage(js_State* J) {
+    BITMAP* bm = js_touserdata(J, 0, TAG_BITMAP);
+    const char* fname = js_tostring(J, 1);
 
     if (!save_tiff(bm, fname)) {
         js_error(J, "Can't save Bitmap to TIFF file '%s'", fname);
@@ -213,7 +209,7 @@ static void Bitmap_SaveTiffImage(js_State *J) {
  *
  * @param J VM state.
  */
-void init_tiff(js_State *J) {
+void init_tiff(js_State* J) {
     LOGF("%s\n", __PRETTY_FUNCTION__);
 
 #if LINUX == 1

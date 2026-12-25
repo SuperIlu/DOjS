@@ -27,8 +27,7 @@ SOFTWARE.
 
 #include "DOjS.h"
 #include "bitmap.h"
-
-void init_exif(js_State *J);
+#include "exif.h"
 
 /************
 ** defines **

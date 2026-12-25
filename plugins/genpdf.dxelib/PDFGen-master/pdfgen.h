@@ -3,7 +3,7 @@
  * It supports text, shapes, images etc...
  * Capable of handling millions of objects without too much performance
  * penalty.
- * Public domain license - no warrenty implied; use at your own risk.
+ * Public domain license - no warranty implied; use at your own risk.
  * @file pdfgen.h
  */
 #ifndef PDFGEN_H
@@ -45,7 +45,7 @@ struct pdf_doc *pdf = pdf_create(PDF_A4_WIDTH, PDF_A4_HEIGHT, &info);
 pdf_set_font(pdf, "Times-Roman");
 pdf_append_page(pdf);
 pdf_add_text(pdf, NULL, "This is text", 12, 50, 20, PDF_BLACK);
-pdf_add_line(pdf, NULL, 50, 24, 150, 24);
+pdf_add_line(pdf, NULL, 50, 24, 150, 24, 3, PDF_BLACK);
 pdf_save(pdf, "output.pdf");
 pdf_destroy(pdf);
  * @endcode
@@ -148,9 +148,14 @@ struct jpeg_header {
  * PPM color spaces
  */
 enum {
-    PPM_BINARY_COLOR_RGB,  //!< binary ppm with RGB colors (magic number P5)
+    PPM_BINARY_COLOR_RGB,  //!< binary ppm with RGB colors (magic number P6)
     PPM_BINARY_COLOR_GRAY, //!< binary ppm with grayscale colors (magic number
-                           //!< P6)
+                           //!< P5)
+    PPM_ASCII_COLOR_RGB,   //!< ascii ppm with RGB colors (magic number P3)
+    PPM_ASCII_COLOR_GRAY,  //!< ascii ppm with grayscale colors (magic number
+                           //!< P2)
+    PPM_BINARY_BITMAP,     //!< binary pbm bitmap (magic number P4)
+    PPM_ASCII_BITMAP,      //!< ascii pbm bitmap (magic number P1)
 };
 
 /**
@@ -205,13 +210,13 @@ struct pdf_path_operation {
  * Convert a value in inches into a number of points.
  * @param inch inches value to convert to points
  */
-#define PDF_INCH_TO_POINT(inch) ((float)((inch)*72.0f))
+#define PDF_INCH_TO_POINT(inch) ((float)((inch) * 72.0f))
 
 /**
  * Convert a value in milli-meters into a number of points.
  * @param mm millimeter value to convert to points
  */
-#define PDF_MM_TO_POINT(mm) ((float)((mm)*72.0f / 25.4f))
+#define PDF_MM_TO_POINT(mm) ((float)((mm) * 72.0f / 25.4f))
 
 /*! Point width of a standard US-Letter page */
 #define PDF_LETTER_WIDTH PDF_INCH_TO_POINT(8.5f)
@@ -237,7 +242,7 @@ struct pdf_path_operation {
  * in PDFGen
  */
 #define PDF_RGB(r, g, b)                                                     \
-    (uint32_t)((((r)&0xff) << 16) | (((g)&0xff) << 8) | (((b)&0xff)))
+    (uint32_t)((((r) & 0xff) << 16) | (((g) & 0xff) << 8) | (((b) & 0xff)))
 
 /**
  * Convert four 8-bit ARGB values into a single packed 32-bit
@@ -246,8 +251,8 @@ struct pdf_path_operation {
  * (transparent)
  */
 #define PDF_ARGB(a, r, g, b)                                                 \
-    (uint32_t)(((uint32_t)((a)&0xff) << 24) | (((r)&0xff) << 16) |           \
-               (((g)&0xff) << 8) | (((b)&0xff)))
+    (uint32_t)(((uint32_t)((a) & 0xff) << 24) | (((r) & 0xff) << 16) |       \
+               (((g) & 0xff) << 8) | (((b) & 0xff)))
 
 /*! Utility macro to provide bright red */
 #define PDF_RED PDF_RGB(0xff, 0, 0)
@@ -332,10 +337,36 @@ void pdf_clear_err(struct pdf_doc *pdf);
 int pdf_set_font(struct pdf_doc *pdf, const char *font);
 
 /**
- * Calculate the width of a given string in the current font
+ * Sets the font to use for text objects by loading a TrueType font file.
+ * The font is embedded in the PDF document.
+ * Note: The font selection should be done before text is output,
+ * and will remain until pdf_set_font or pdf_set_font_ttf is called again.
+ * @param pdf PDF document to update font on
+ * @param path Filesystem path to a TrueType (.ttf) font file
+ * @return NULL on failure, name of the font to use on success (this is used
+ * for pdf_get_font_text_width)
+ */
+const char *pdf_set_font_ttf(struct pdf_doc *pdf, const char *path);
+
+/**
+ * Sets the font to use for text objects by loading a TrueType font file from
+ * a FILE pointer.
+ *
+ * @param pdf PDF document to update font on
+ * @param fp TTF font file pointer (must be readable and seekable)
+ * @param path Name of font for error messages and for internal PDF reference
+ * @return NULL on failure, name of the font to use on success
+ */
+const char *pdf_set_font_ttf_file(struct pdf_doc *pdf, FILE *fp,
+                                  const char *path);
+
+/**
+ * Calculate the width of a given string in the given font
  * @param pdf PDF document
- * @param font_name Name of the font to get the width of.
- *  This must be one of the standard PDF fonts:
+ * @param font_name Name of the font to get the width of
+ *  (NULL => currently selected font).
+ *  This must be either the name of a TrueType font previously loaded
+ *  via @ref pdf_set_font_ttf, or one of the standard PDF fonts:
  *  Courier, Courier-Bold, Courier-BoldOblique, Courier-Oblique,
  *  Helvetica, Helvetica-Bold, Helvetica-BoldOblique, Helvetica-Oblique,
  *  Times-Roman, Times-Bold, Times-Italic, Times-BoldItalic,
@@ -473,6 +504,28 @@ int pdf_add_text_wrap(struct pdf_doc *pdf, struct pdf_object *page,
                       int align, float *height);
 
 /**
+ * Add a line of text formatted with a minimal subset of bbcode.
+ * Supported tags: [b]bold[/b], [i]italic[/i],
+ * [color=\#rrggbb]coloured[/color] (also spelled [colour=...]) and
+ * [url=https://example.com]link text[/url] ([url]target[/url] links to the
+ * enclosed text). Tags nest, with a closing tag restoring the enclosing
+ * state. Unrecognised or mismatched tags are rendered as literal text.
+ * Bold/italic switch to the matching style of the current built-in font's
+ * family (Helvetica/Times/Courier); they have no effect on TTF fonts.
+ * @param pdf PDF document to add to
+ * @param page Page to add object to (NULL => most recently added page)
+ * @param text bbcode-formatted string to display
+ * @param size Point size of the font
+ * @param xoff X location to put it in
+ * @param yoff Y location to put it in
+ * @param colour Default colour of the text
+ * @return 0 on success, < 0 on failure
+ */
+int pdf_add_bbcode(struct pdf_doc *pdf, struct pdf_object *page,
+                   const char *text, float size, float xoff, float yoff,
+                   uint32_t colour);
+
+/**
  * Add a line to the document
  * @param pdf PDF document to add to
  * @param page Page to add object to (NULL => most recently added page)
@@ -486,6 +539,28 @@ int pdf_add_text_wrap(struct pdf_doc *pdf, struct pdf_object *page,
  */
 int pdf_add_line(struct pdf_doc *pdf, struct pdf_object *page, float x1,
                  float y1, float x2, float y2, float width, uint32_t colour);
+
+/**
+ * Add a line with a dash pattern (dashed/dotted etc...)
+ * @param pdf PDF document to add to
+ * @param page Page to add object to (NULL => most recently added page)
+ * @param x1 X offset of start of line
+ * @param y1 Y offset of start of line
+ * @param x2 X offset of end of line
+ * @param y2 Y offset of end of line
+ * @param width Width of the line
+ * @param colour Colour to draw the line
+ * @param pattern Array of alternating dash & gap lengths describing the
+ *        pattern, e.g. {6, 3} => dashed, {1, 2} => dotted. At least one
+ *        length must be non-zero
+ * @param pattern_len Number of entries in pattern (0 => solid line)
+ * @param phase Distance into the pattern at which to start the line
+ * @return 0 on success, < 0 on failure
+ */
+int pdf_add_line_pattern(struct pdf_doc *pdf, struct pdf_object *page,
+                         float x1, float y1, float x2, float y2, float width,
+                         uint32_t colour, const float pattern[],
+                         int pattern_len, float phase);
 
 /**
  * Add a cubic bezier curve to the document
@@ -665,7 +740,7 @@ int pdf_add_bookmark(struct pdf_doc *pdf, struct pdf_object *page, int parent,
  * @param target_page Page to jump to for link
  * @param target_x X coordinate to position at the left of the view
  * @param target_y Y coordinate to position at the top of the view
- * @return < 0 on failure, new bookmark id on success
+ * @return < 0 on failure, new link id on success
  */
 int pdf_add_link(struct pdf_doc *pdf, struct pdf_object *page, float x,
                  float y, float width, float height,
@@ -682,10 +757,13 @@ enum {
     PDF_BARCODE_UPCA,  //!< Produce UPC-A style barcodes
     PDF_BARCODE_EAN8,  //!< Produce EAN-8 style barcodes
     PDF_BARCODE_UPCE,  //!< Produce UPC-E style barcodes
+    PDF_BARCODE_QR,    //!< Produce QR codes
 };
 
 /**
- * Add a barcode to the document
+ * Add a barcode to the document.
+ * QR codes are drawn as a square of side min(width, height), use error
+ * correction level 'L' and support payloads of up to 106 bytes
  * @param pdf PDF document to add barcode to
  * @param page Page to add barcode to (NULL => most recently added page)
  * @param code Type of barcode to add (PDF_BARCODE_xxx)
@@ -703,10 +781,10 @@ int pdf_add_barcode(struct pdf_doc *pdf, struct pdf_object *page, int code,
 
 /**
  * Add image data as an image to the document.
- * Image data must be one of: JPEG, PNG, PPM, PGM or BMP formats
+ * Image data must be one of: JPEG, PNG, PPM/PGM/PBM or BMP formats
  * Passing 0 for either the display width or height will
  * include the image but not render it visible.
- * Passing a negative number either the display height or width will
+ * Passing a negative number for either the display height or width will
  * have the image be resized while keeping the original aspect ratio.
  * @param pdf PDF document to add image to
  * @param page Page to add image to (NULL => most recently added page)
@@ -726,7 +804,7 @@ int pdf_add_image_data(struct pdf_doc *pdf, struct pdf_object *page, float x,
  * Add a raw 24 bit per pixel RGB buffer as an image to the document
  * Passing 0 for either the display width or height will
  * include the image but not render it visible.
- * Passing a negative number either the display height or width will
+ * Passing a negative number for either the display height or width will
  * have the image be resized while keeping the original aspect ratio.
  * @param pdf PDF document to add image to
  * @param page Page to add image to (NULL => most recently added page)
@@ -745,6 +823,10 @@ int pdf_add_rgb24(struct pdf_doc *pdf, struct pdf_object *page, float x,
 
 /**
  * Add a raw 8 bit per pixel grayscale buffer as an image to the document
+ * Passing 0 for either the display width or height will
+ * include the image but not render it visible.
+ * Passing a negative number for either the display height or width will
+ * have the image be resized while keeping the original aspect ratio.
  * @param pdf PDF document to add image to
  * @param page Page to add image to (NULL => most recently added page)
  * @param x X offset to put image at
@@ -764,10 +846,10 @@ int pdf_add_grayscale8(struct pdf_doc *pdf, struct pdf_object *page, float x,
  * Add an image file as an image to the document.
  * Passing 0 for either the display width or height will
  * include the image but not render it visible.
- * Passing a negative number either the display height or width will
+ * Passing a negative number for either the display height or width will
  * have the image be resized while keeping the original aspect ratio.
- * Supports image formats: JPEG, PNG, PPM, PGM & BMP
- * @param pdf PDF document to add bookmark to
+ * Supports image formats: JPEG, PNG, PPM/PGM/PBM & BMP
+ * @param pdf PDF document to add image to
  * @param page Page to add image to (NULL => most recently added page)
  * @param x X offset to put image at
  * @param y Y offset to put image at
@@ -792,6 +874,20 @@ int pdf_add_image_file(struct pdf_doc *pdf, struct pdf_object *page, float x,
 int pdf_parse_image_header(struct pdf_img_info *info, const uint8_t *data,
                            size_t length, char *err_msg,
                            size_t err_msg_length);
+
+/**
+ * Save the given pdf document to the supplied filename with password
+ * protection. The document content is encrypted using RC4 40-bit encryption
+ * (PDF Standard Security Handler revision 2) so that a password is required
+ * to open the document in a PDF viewer.
+ * @param pdf PDF document to save
+ * @param filename Name of the file to store the PDF into (NULL for stdout)
+ * @param password Password required to open the document (may be empty or
+ *                 NULL for no password)
+ * @return < 0 on failure, >= 0 on success
+ */
+int pdf_save_encrypted(struct pdf_doc *pdf, const char *filename,
+                       const char *password);
 
 #ifdef __cplusplus
 }

@@ -42,6 +42,7 @@ SOFTWARE.
 #include "qoi.h"
 #include "webp.h"
 #include "jpeg.h"
+#include "dxetiff.h"
 #include "linux/glue.h"
 #else
 #include "3dfx-glide.h"
@@ -528,6 +529,21 @@ static void Bitmap_SaveJpgImage(js_State *J) {
         js_error(J, "Can't save Bitmap to JPG file '%s'", fname);
     }
 }
+
+/**
+ * @brief save Bitmap to file.
+ * SaveTiffImage(fname:string)
+ *
+ * @param J the JS context.
+ */
+static void Bitmap_SaveTiffImage(js_State* J) {
+    BITMAP* bm = js_touserdata(J, 0, TAG_BITMAP);
+    const char* fname = js_tostring(J, 1);
+
+    if (!save_tiff(bm, fname)) {
+        js_error(J, "Can't save Bitmap to TIFF file '%s'", fname);
+    }
+}
 #endif
 
 /**
@@ -617,6 +633,7 @@ void init_bitmap(js_State *J) {
         NPROTDEF(J, Bitmap, SavePcxImage, 1);
         NPROTDEF(J, Bitmap, SaveTgaImage, 1);
 #if LINUX == 1
+        NPROTDEF(J, Bitmap, SaveTiffImage, 1);
         NPROTDEF(J, Bitmap, SavePngImage, 1);
         NPROTDEF(J, Bitmap, SaveQoiImage, 1);
         NPROTDEF(J, Bitmap, SaveWebpImage, 2);

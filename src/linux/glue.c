@@ -22,6 +22,12 @@
 #include "vorbis.h"
 #include "gifanim.h"
 #include "ogl.h"
+#include "mmsynth.h"
+#include "dxetiff.h"
+
+#if WINDOWS != 1
+#include "exif.h"
+#endif
 
 #include "allegro/internal/aintern.h"
 #if WINDOWS == 1
@@ -93,7 +99,15 @@ void glue_init(js_State *J) {
     init_genpdf(J);
     init_vorbis(J);
     init_gifanim(J);
+    init_mmsynth(J);
+    init_tiff(J);
+    // TODO exif
+    // TODO smacker
+    // TODO modplayer
+    // TODO crsid
+    // TODO cpuid
 #if WINDOWS != 1
+    init_exif(J);
     init_ogl(J);
 #endif
 }
@@ -179,6 +193,8 @@ struct BITMAP *load_bitmap_pf(PACKFILE *f, struct RGB *pal, const char *aext) {
         return load_png_pf(f, pal);
     } else if (stricmp("qoi", aext) == 0) {
         return load_qoi_pf(f, pal);
+    // } else if (stricmp("tif", aext) == 0) { // TODO
+    //     return load_tif_pf(f, pal);
     } else if ((stricmp("wep", aext) == 0) || (stricmp("wep", aext) == 0) || (stricmp("webp", aext) == 0)) {
         return load_webp_pf(f, pal);
     } else {

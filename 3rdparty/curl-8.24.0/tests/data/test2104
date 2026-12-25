@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="US-ASCII"?>
+<testcase>
+<info>
+<keywords>
+DNS cache
+</keywords>
+</info>
+
+<reply>
+<dns>
+</dns>
+</reply>
+
+<client>
+<server>
+dns
+</server>
+<features>
+override-dns
+</features>
+<name>
+Get three URLs with bad hostname - cache
+</name>
+<setenv>
+CURL_DNS_SERVER=127.0.0.1:%DNSPORT
+</setenv>
+<command>
+http://examplehost.invalid/%TESTNUMBER http://examplehost.invalid/%TESTNUMBER http://examplehost.invalid/%TESTNUMBER
+</command>
+</client>
+
+<verify>
+# curl: (6) Could not resolve host: examplehost.invalid
+<errorcode>
+6
+</errorcode>
+
+# Ignore HTTPS requests here
+<dns host="examplehost.invalid QTYPE A">
+QNAME examplehost.invalid QTYPE A
+%if IPv6
+QNAME examplehost.invalid QTYPE AAAA
+%endif
+</dns>
+</verify>
+</testcase>

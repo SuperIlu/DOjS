@@ -25,21 +25,16 @@ run_fail() {
 # Run the test program
 run "valgrind" valgrind -q --leak-check=full --error-exitcode=1 ./testprog
 
-# We can either use pdftotext or acroread to process it. The results should
-# be the same
-if [ "$1" = "acroread" ] ; then
-	run "acroread" acroread -toPostScript output.pdf
-	run "ps2ascii" ps2ascii output.ps output.txt
-else
-	run "pdftotext" pdftotext -layout output.pdf
-fi
+run "pdftotext" pdftotext -layout output.pdf
 run "pdftk" pdftk output.pdf dump_data output output.pdftk
+run "pdftotext_encrypted" pdftotext -layout -upw secret output_encrypted.pdf output_encrypted.txt
 
 # Produces output.ppm
 run "pdfppm-p4" pdftoppm -f 4 -l 4 -singlefile output.pdf output
 
 # Check for various output strings
 run "check utf8 characters" grep -q "Special characters: €ÜŽžŠšÁáüöäÄÜÖß" output.txt
+run "check utf8 characters encrypted" grep -q "Special characters: €ÜŽžŠšÁáüöäÄÜÖß" output_encrypted.txt
 run "check special characters" grep -q "( ) < > \[ \] { } / %" output.txt
 run_fail "check for line wrapping" grep -q "This is a great big long string that I hope will wrap properly around several lines." output.txt
 
@@ -51,9 +46,10 @@ run "check barcode EAN13" grep -q "EAN-13:4003994155486" output-barcodes.txt
 run "check barcode UPC-A" grep -q "EAN-13:0003994155480" output-barcodes.txt
 run "check barcode Code 128" grep -q "CODE-128:Code128" output-barcodes.txt
 run "check barcode CODE 39" grep -q "CODE-39:CODE39" output-barcodes.txt
+run "check barcode QR" grep -q "QR-Code:https://github.com/AndreRenaud/PDFGen" output-barcodes.txt
 
 # Check for pdftk meta data
-run "check page count" grep -q "NumberOfPages: 5$" output.pdftk
+run "check page count" grep -q "NumberOfPages: 6$" output.pdftk
 run "check bookmarks" grep -q "BookmarkTitle: First page$" output.pdftk
 run "check for subject" grep -q "InfoValue: My subject$" output.pdftk
 

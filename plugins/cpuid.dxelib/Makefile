@@ -1,6 +1,9 @@
-DXE_LDFLAGS	= 
-DXE_CFLAGS	= -DVERSION=\"0.5.0\"
+LIBGCC_NAME=$(shell $(CC) -print-file-name=libgcc.a)
+LIBGCC_PATH=$(dir $(LIBGCC_NAME))
+
+DXE_CFLAGS	= -I$(DOJSPATH)/$(CPUID)
+DXE_LDFLAGS	= -L$(DOJSPATH)/$(CPUID)/libcpuid/.libs -L$(LIBGCC_PATH) -lcpuid -lgcc
 DXE_NAME	= cpuid.DXE
-DXE_FILES   = asm-bits.o cpuid_main.o libcpuid_util.o recog_amd.o recog_intel.o rdtsc.o
+DXE_FILES   = 
 
 include ../Makefile.dxemk

@@ -1,3 +1,20 @@
+# Version 1.15.0 (Tenance the main) / December 25th, 2026
+* Updated to mbedTLS 3.6.8
+* Updated cURL to 8.24.0
+* Switched DOS Allegro to precompiled binaries of my DOSlegro fork
+* Updated MuJS to 1.3.11
+* Updated libpng to 1.6.59
+* Updated jasper to 4.2.9
+* Updated `Zip` to 0.3.16
+* Updated zlib to 1.3.1
+* Updated libjpeg to 10
+* Updated tiff to 4.7.2
+* Updated exiff to 0.6.26
+* Updated libcpuid to 0.8.2
+* Updated stb_vorbis to 1.25
+* Updated genann to 1.1.1
+* Updated nanosvg, pl_mpeg, micromod-c, ibxm-ac, pdfgen
+
 # Version 1.14.0 (Up the grade) / November 22th, 2025
 * fixed error message for library loading in win32
 * fixed SQLite3 database opening in win32

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="US-ASCII"?>
+<testcase>
+<info>
+<keywords>
+unittest
+mime
+SMTP
+</keywords>
+</info>
+
+<client>
+<features>
+unittest
+</features>
+<name>
+MIME headers and file read errors
+</name>
+<command>
+%LOGDIR/mime%TESTNUMBER
+</command>
+<file name="%LOGDIR/mime%TESTNUMBER">
+attachment
+</file>
+</client>
+</testcase>

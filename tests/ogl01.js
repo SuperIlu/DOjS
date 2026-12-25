@@ -6,23 +6,23 @@ ported version shared with kind permission of Ray Toal (https://twitter.com/rtoa
 */
 LoadLibrary("ogl");
 
-var count = 0;
-for (var e in global) {
-    if (typeof global[e] === "function") {
-        if (e.startsWith("gl")) {
-            count++;
-        }
-    }
-}
-Println("GL members        : " + Object.keys(GL).length);
-Println("Open GL functions : " + count);
-
 // Sets up global attributes like clear color and drawing color, enables and
 // initializes any needed modes (in this case we want backfaces culled), and
 // sets up the desired projection and modelview matrices. It is cleaner to
 // define these operations in a function separate from main().
 function Setup() {
     glInit();
+
+    var count = 0;
+    for (var e in global) {
+        if (typeof global[e] === "function") {
+            if (e.startsWith("gl")) {
+                count++;
+            }
+        }
+    }
+    Println("GL members        : " + Object.keys(GL).length);
+    Println("Open GL functions : " + count);
 
     // Set the current clear color to sky blue and the current drawing color to
     // white.

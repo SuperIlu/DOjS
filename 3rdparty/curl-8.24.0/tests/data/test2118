@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="US-ASCII"?>
+<testcase>
+<info>
+<keywords>
+HTTPS
+HTTP GET
+PEM certificate
+libtest
+</keywords>
+</info>
+
+<reply>
+</reply>
+
+<client>
+<features>
+SSL
+local-http
+!rustls
+</features>
+<server>
+https test-localhost.nn.pem
+</server>
+<name>
+VERIFYHOST with VERIFYPEER disabled rejects a mismatching certificate
+</name>
+<command>
+https://localhost:%HTTPSPORT/%TESTNUMBER
+</command>
+</client>
+
+<verify>
+<errorcode>
+60
+</errorcode>
+</verify>
+</testcase>

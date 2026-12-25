@@ -3,8 +3,19 @@
         {
             "name": "Linux",
             "includePath": [
-                "${workspaceFolder}/**",
-                "${workspaceFolder}/allegro-4.2.2-xc-master/include/**"
+                "${workspaceFolder}/src/**",
+                "${workspaceFolder}/3rdparty/allegro-4.2.2-xc-master/include/**",
+                "${workspaceFolder}/3rdparty/alpng13/src/**",
+                "${workspaceFolder}/3rdparty/bzip2-1.0.8/**",
+                "${workspaceFolder}/3rdparty/curl-8.10.1/include/**",
+                "${workspaceFolder}/3rdparty/dzcomm/include/**",
+                "${workspaceFolder}/3rdparty/ini-20220806/src/**",
+                "${workspaceFolder}/3rdparty/MesaFX-3.4-master/include/**",
+                "${workspaceFolder}/3rdparty/mujs-1.0.5/**",
+                "${workspaceFolder}/3rdparty/mbedtls-3.6.2/include/**",
+                "${workspaceFolder}/3rdparty/Watt-32/inc/**",
+                "${workspaceFolder}/3rdparty/zip-0.3.2/src/**",
+                "${workspaceFolder}/3rdparty/zlib-1.3.1/**"
             ],
             "defines": [
                 "LFB_3DFX",
@@ -12,10 +23,8 @@
                 "USE_MESA",
                 "USE_GLUT"
             ],
-            "compilerPath": "/usr/bin/gcc",
-            "cStandard": "c11",
-            "cppStandard": "c++17",
-            "intelliSenseMode": "clang-x64"
+            "cStandard": "c99",
+            "intelliSenseMode": "gcc-x86"
         }
     ],
     "version": 4

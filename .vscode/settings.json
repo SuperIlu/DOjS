@@ -1,6 +1,8 @@
 {
     "files.associations": {
         "Makefile.unix": "makefile",
+        "Makefile.win32": "makefile",
+        "Makefile.linux": "makefile",
         "DJGPP.MAK": "makefile",
         "makefile.dojs": "makefile",
         "Makefile.dojs": "makefile",
@@ -44,10 +46,18 @@
         "ogl_const.h": "c",
         "gl.h": "c",
         "ogl.h": "c",
-        "rand.h": "c"
+        "rand.h": "c",
+        "*.err": "c",
+        "AU_CARDS.C": "cpp",
+        "SC_SB16.C": "cpp",
+        "MPXPLAY.C": "cpp",
+        "synth.h": "c"
     },
     "editor.formatOnSave": true,
     "editor.insertSpaces": false,
     "C_Cpp.clang_format_style": "{ BasedOnStyle: Google, ColumnLimit: 180, IndentWidth: 4, SortIncludes: false }",
-    "javascript.suggest.autoImports": false
+    "javascript.suggest.autoImports": false,
+    "cmake.configureOnOpen": false,
+    "git.ignoreLimitWarning": true,
+    "auto-scroll.enabled": false
 }

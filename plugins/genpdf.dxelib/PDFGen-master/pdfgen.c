@@ -203,14 +203,308 @@ static const uint8_t bmp_signature[] = {'B', 'M'};
 static const uint8_t png_signature[] = {0x89, 0x50, 0x4E, 0x47,
                                         0x0D, 0x0A, 0x1A, 0x0A};
 static const uint8_t jpeg_signature[] = {0xff, 0xd8};
-static const uint8_t ppm_signature[] = {'P', '6'};
-static const uint8_t pgm_signature[] = {'P', '5'};
 
 // Special signatures for PNG chunks
 static const char png_chunk_header[] = "IHDR";
 static const char png_chunk_palette[] = "PLTE";
 static const char png_chunk_data[] = "IDAT";
 static const char png_chunk_end[] = "IEND";
+
+/* Worst-case size of the RunLengthEncode output for src_len input bytes:
+ * every byte as a 1-byte literal run (2 bytes each) plus the EOD marker */
+#define PDF_RLE_MAX_LEN(src_len) ((src_len) * 2 + 1)
+
+/** PDF RunLengthEncode - PackBits variant per PDF spec 7.4.5
+ *  Writes into dst, which must hold at least PDF_RLE_MAX_LEN(src_len)
+ *  bytes. Returns encoded length.
+ *
+ *  Encoding:
+ *    length byte 0..127   -> copy next (length+1) literal bytes  [1..128]
+ *    length byte 129..255 -> repeat next byte (257-length) times [2..128]
+ *    length byte 128      -> EOD
+ */
+static size_t pdf_rle_encode(const uint8_t *src, size_t src_len, uint8_t *dst)
+{
+    size_t si = 0, di = 0;
+
+    while (si < src_len) {
+        /* Look for a run */
+        size_t run = 1;
+        while (si + run < src_len && run < 128 && src[si + run] == src[si])
+            run++;
+
+        if (run >= 3) {
+            dst[di++] = (uint8_t)(257 - run);
+            dst[di++] = src[si];
+            si += run;
+        } else {
+            /* Gather literals */
+            size_t lit_start = si;
+            size_t lit_len = 0;
+            while (si < src_len && lit_len < 128) {
+                size_t ahead = 1;
+                while (si + ahead < src_len && ahead < 128 &&
+                       src[si + ahead] == src[si])
+                    ahead++;
+                if (ahead >= 3 && lit_len > 0)
+                    break;
+                si++;
+                lit_len++;
+            }
+            dst[di++] = (uint8_t)(lit_len - 1);
+            memcpy(&dst[di], &src[lit_start], lit_len);
+            di += lit_len;
+        }
+    }
+    dst[di++] = 128; /* EOD */
+
+    return di;
+}
+
+// Read big-endian values from a byte array (used for TTF parsing)
+static uint16_t ttf_be16(const uint8_t *p)
+{
+    return ((uint16_t)p[0] << 8) | p[1];
+}
+
+static uint32_t ttf_be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | p[3];
+}
+
+static int16_t ttf_bes16(const uint8_t *p)
+{
+    return (int16_t)ttf_be16(p);
+}
+
+// Find a table in a TrueType font file by its 4-byte tag.
+// Returns a pointer to the table data and optionally sets *table_len.
+static const uint8_t *ttf_find_table(const uint8_t *data, size_t data_len,
+                                     const char *tag, uint32_t *table_len)
+{
+    if (data_len < 12)
+        return NULL;
+    uint16_t numTables = ttf_be16(data + 4);
+    if (numTables > (data_len - 12) / 16)
+        numTables = (uint16_t)((data_len - 12) / 16);
+    for (uint16_t i = 0; i < numTables; i++) {
+        if ((size_t)(12 + ((size_t)i + 1) * 16) > data_len)
+            break;
+        const uint8_t *entry = data + 12 + (size_t)i * 16;
+        if (memcmp(entry, tag, 4) == 0) {
+            uint32_t offset = ttf_be32(entry + 8);
+            uint32_t length = ttf_be32(entry + 12);
+            if ((size_t)offset + length > data_len)
+                return NULL;
+            if (table_len)
+                *table_len = length;
+            return data + offset;
+        }
+    }
+    return NULL;
+}
+
+// Look up glyph ID in a format-4 cmap subtable.
+// The `subtable` pointer must point directly to the start of a format-4
+// subtable (i.e., ttf_be16(subtable) == 4).
+static uint16_t ttf_cmap_subtable_lookup(const uint8_t *subtable,
+                                         size_t subtable_len,
+                                         uint32_t unicode)
+{
+    if (!subtable || subtable_len < 14)
+        return 0;
+
+    uint16_t segCountX2 = ttf_be16(subtable + 6);
+    uint16_t segCount = segCountX2 / 2;
+    const uint8_t *endCounts = subtable + 14;
+    const uint8_t *startCounts = endCounts + segCountX2 + 2;
+    const uint8_t *idDeltas = startCounts + segCountX2;
+    const uint8_t *idRangeOffsets = idDeltas + segCountX2;
+
+    if (14 + (size_t)segCountX2 * 4 + 2 > subtable_len)
+        return 0;
+
+    for (uint16_t i = 0; i < segCount; i++) {
+        uint16_t endCount = ttf_be16(endCounts + (size_t)i * 2);
+        if (unicode > endCount)
+            continue;
+        uint16_t startCount = ttf_be16(startCounts + (size_t)i * 2);
+        if (unicode < startCount)
+            return 0; // No segment covers this codepoint
+        int16_t idDelta = ttf_bes16(idDeltas + (size_t)i * 2);
+        uint16_t idRangeOffset = ttf_be16(idRangeOffsets + (size_t)i * 2);
+
+        uint16_t glyphId;
+        if (idRangeOffset == 0) {
+            glyphId =
+                (uint16_t)((unicode + (uint32_t)(uint16_t)idDelta) & 0xFFFFu);
+        } else {
+            const uint8_t *ptr = idRangeOffsets + (size_t)i * 2 +
+                                 idRangeOffset +
+                                 (size_t)(unicode - startCount) * 2;
+            if (ptr < subtable || ptr + 2 > subtable + subtable_len)
+                return 0;
+            glyphId = ttf_be16(ptr);
+            if (glyphId == 0)
+                return 0;
+            glyphId =
+                (uint16_t)((glyphId + (uint32_t)(uint16_t)idDelta) & 0xFFFFu);
+        }
+        return glyphId;
+    }
+    return 0;
+}
+
+// Find the best format-4 cmap subtable in a full cmap table.
+// Returns a pointer to the subtable start (within `cmap`), and sets
+// `*out_subtable_len` to the length given in the subtable header.
+// Returns NULL if no suitable subtable is found.
+static const uint8_t *ttf_find_cmap_subtable(const uint8_t *cmap,
+                                             size_t cmap_len,
+                                             uint16_t *out_subtable_len)
+{
+    if (!cmap || cmap_len < 4)
+        return NULL;
+    uint16_t numTables = ttf_be16(cmap + 2);
+    if (numTables > (cmap_len - 4) / 8)
+        numTables = (uint16_t)((cmap_len - 4) / 8);
+    const uint8_t *best_subtable = NULL;
+    int best_priority = -1;
+
+    for (uint16_t i = 0; i < numTables; i++) {
+        size_t rec_off = 4 + (size_t)i * 8;
+        if (rec_off + 8 > cmap_len)
+            break;
+        const uint8_t *rec = cmap + rec_off;
+        uint16_t platformID = ttf_be16(rec);
+        uint16_t platEncID = ttf_be16(rec + 2);
+        uint32_t subtable_offset = ttf_be32(rec + 4);
+        if ((size_t)subtable_offset + 4 > cmap_len)
+            continue;
+        const uint8_t *sub = cmap + subtable_offset;
+        uint16_t fmt = ttf_be16(sub);
+        if (fmt != 4)
+            continue; // Only format 4 is supported
+
+        int priority;
+        if (platformID == 3 && platEncID == 1)
+            priority = 3; // Windows Unicode BMP - preferred
+        else if (platformID == 0 && (platEncID == 3 || platEncID == 4))
+            priority = 2; // Unicode BMP
+        else if (platformID == 0)
+            priority = 1; // Other Unicode
+        else if (platformID == 1 && platEncID == 0)
+            priority = 0; // Mac Roman fallback
+        else
+            continue;
+
+        if (priority > best_priority) {
+            best_priority = priority;
+            best_subtable = sub;
+        }
+    }
+    if (!best_subtable)
+        return NULL;
+    if (out_subtable_len)
+        *out_subtable_len = ttf_be16(best_subtable + 2);
+    return best_subtable;
+}
+
+// Get the advance width of a glyph from the hmtx table.
+static uint16_t ttf_hmtx_advance(const uint8_t *hmtx, size_t hmtx_len,
+                                 uint16_t glyph_id, uint16_t num_h_metrics)
+{
+    if (!hmtx || num_h_metrics == 0)
+        return 0;
+    if (glyph_id < num_h_metrics) {
+        size_t offset = (size_t)glyph_id * 4;
+        if (offset + 2 > hmtx_len)
+            return 0;
+        return ttf_be16(hmtx + offset);
+    }
+    // Glyphs past numberOfHMetrics share the last advance width
+    size_t offset = (size_t)(num_h_metrics - 1) * 4;
+    if (offset + 2 > hmtx_len)
+        return 0;
+    return ttf_be16(hmtx + offset);
+}
+
+// Extract the PostScript name (nameID 6) from the TTF 'name' table.
+static void ttf_extract_name(const uint8_t *name_table, size_t table_len,
+                             char *out, size_t out_len)
+{
+    if (!out || out_len == 0)
+        return;
+    out[0] = '\0';
+    if (!name_table || table_len < 6)
+        return;
+    uint16_t count = ttf_be16(name_table + 2);
+    if (count > (table_len - 6) / 12)
+        count = (uint16_t)((table_len - 6) / 12);
+    uint16_t stringOffset = ttf_be16(name_table + 4);
+
+    for (uint16_t i = 0; i < count; i++) {
+        size_t rec_off = 6 + (size_t)i * 12;
+        if (rec_off + 12 > table_len)
+            break;
+        const uint8_t *rec = name_table + rec_off;
+        uint16_t platformID = ttf_be16(rec);
+        uint16_t nameID = ttf_be16(rec + 6);
+        uint16_t length = ttf_be16(rec + 8);
+        uint16_t offset = ttf_be16(rec + 10);
+        if (nameID != 6) // Only the PostScript name (ID 6)
+            continue;
+        size_t str_off = stringOffset + offset;
+        if (str_off + length > table_len)
+            continue;
+        const uint8_t *str = name_table + str_off;
+        if (platformID == 3) {
+            // Windows UTF-16 BE: extract only ASCII characters
+            size_t ascii_len = 0;
+            size_t safe_length = length;
+            if (safe_length > table_len - str_off)
+                safe_length = table_len - str_off;
+            for (size_t j = 0; j + 1 < safe_length && ascii_len < out_len - 1;
+                 j += 2) {
+                uint16_t cp = ttf_be16(str + j);
+                if (cp < 128)
+                    out[ascii_len++] = (char)cp;
+            }
+            out[ascii_len] = '\0';
+            if (ascii_len > 0)
+                return;
+        } else if (platformID == 1) {
+            // Mac Roman: ASCII-compatible
+            size_t safe_length = length;
+            if (safe_length > table_len - str_off)
+                safe_length = table_len - str_off;
+            size_t copy_len =
+                safe_length < out_len - 1 ? safe_length : out_len - 1;
+            memcpy(out, str, copy_len);
+            out[copy_len] = '\0';
+            return;
+        }
+    }
+}
+
+// PDF standard fonts
+static const char *valid_fonts[] = {
+    "Times-Roman",
+    "Times-Bold",
+    "Times-Italic",
+    "Times-BoldItalic",
+    "Helvetica",
+    "Helvetica-Bold",
+    "Helvetica-Oblique",
+    "Helvetica-BoldOblique",
+    "Courier",
+    "Courier-Bold",
+    "Courier-Oblique",
+    "Courier-BoldOblique",
+    "Symbol",
+    "ZapfDingbats",
+};
 
 typedef struct pdf_object pdf_object;
 
@@ -219,6 +513,8 @@ enum {
     OBJ_info,
     OBJ_stream,
     OBJ_font,
+    OBJ_font_descriptor,
+    OBJ_cid_font,
     OBJ_page,
     OBJ_bookmark,
     OBJ_outline,
@@ -274,16 +570,46 @@ struct pdf_object {
         struct {
             char name[64];
             int index;
+            bool is_ttf;
+            // TTF: raw table copies kept for glyph lookups at text-add time
+            uint8_t *cmap_data; // copy of best format-4 cmap subtable
+            uint32_t cmap_data_len;
+            uint8_t *hmtx_data; // copy of hmtx table
+            uint32_t hmtx_data_len;
+            uint16_t num_h_metrics; // from hhea
+            int units_per_em;       // from head
+            int descriptor_index;   // index of OBJ_font_descriptor
+            int cid_font_index;     // index of OBJ_cid_font descendant
         } font;
         struct {
-            struct pdf_object *page; /* Page containing link */
-            float llx;               /* Clickable rectangle */
+            char font_name[64];
+            int descriptor_index; // index of OBJ_font_descriptor
+            int default_width; // /DW: PDF width (thousandths/em) for unlisted
+                               // glyphs
+            uint16_t
+                *glyph_widths; // per-glyph PDF width; num_h_metrics entries
+            uint16_t num_h_metrics;
+        } cid_font;
+        struct {
+            char font_name[64];
+            int flags;
+            float bbox[4]; // [xmin, ymin, xmax, ymax] in 1000/em units
+            float italic_angle;
+            float ascent;
+            float descent;
+            float cap_height;
+            float stem_v;
+            int font_file_index; // index of stream object with embedded font
+        } font_descriptor;
+        struct {
+            float llx; /* Clickable rectangle */
             float lly;
             float urx;
             float ury;
             struct pdf_object *target_page; /* Target page */
             float target_x;                 /* Target location */
             float target_y;
+            char *uri; /* External URI (NULL => internal link) */
         } link;
     };
 };
@@ -356,7 +682,7 @@ static int bin_offset[] = {
 static inline int flexarray_get_bin(const struct flexarray *flex, int index)
 {
     (void)flex;
-    for (size_t i = 0; i < ARRAY_SIZE(bin_offset); i++)
+    for (int i = 0; i < (int)ARRAY_SIZE(bin_offset); i++)
         if (index < bin_offset[i])
             return i - 1;
     return -1;
@@ -398,11 +724,17 @@ static int flexarray_set(struct flexarray *flex, int index, void *data)
     int bin = flexarray_get_bin(flex, index);
     if (bin < 0)
         return -EINVAL;
-    if (bin >= flex->bin_count) {
-        void ***bins = (void ***)realloc(flex->bins, (flex->bin_count + 1) *
-                                                         sizeof(*flex->bins));
+    while (bin >= flex->bin_count) {
+        void ***bins =
+            (void ***)malloc((flex->bin_count + 1) * sizeof(*flex->bins));
         if (!bins)
             return -ENOMEM;
+        if (flex->bins) {
+            for (int i = 0; i < flex->bin_count; i++) {
+                bins[i] = flex->bins[i];
+            }
+            free(flex->bins);
+        }
         flex->bin_count++;
         flex->bins = bins;
         flex->bins[flex->bin_count - 1] =
@@ -413,9 +745,12 @@ static int flexarray_set(struct flexarray *flex, int index, void *data)
             return -ENOMEM;
         }
     }
-    flex->item_count++;
+    /* Only extend the item count when appending; overwriting an
+     * existing slot must not inflate the size */
+    if (index >= flex->item_count)
+        flex->item_count = index + 1;
     flex->bins[bin][flexarray_get_bin_offset(flex, bin, index)] = data;
-    return flex->item_count - 1;
+    return index;
 }
 
 static inline int flexarray_append(struct flexarray *flex, void *data)
@@ -441,10 +776,8 @@ static inline void *flexarray_get(const struct flexarray *flex, int index)
  */
 
 #define INIT_DSTR                                                            \
-    (struct dstr)                                                            \
-    {                                                                        \
-        .static_data = {0}, .data = NULL, .alloc_len = 0, .used_len = 0      \
-    }
+    (struct dstr){                                                           \
+        .static_data = {0}, .data = NULL, .alloc_len = 0, .used_len = 0}
 
 static char *dstr_data(struct dstr *str)
 {
@@ -462,7 +795,7 @@ static ssize_t dstr_ensure(struct dstr *str, size_t len)
         return 0;
     if (!str->data && len <= sizeof(str->static_data))
         str->alloc_len = len;
-    else if (str->alloc_len < len) {
+    else {
         size_t new_len;
 
         new_len = len + 4096;
@@ -489,7 +822,7 @@ static ssize_t dstr_ensure(struct dstr *str, size_t len)
 // This breaks the PDF output, so we force a 'safe' locale.
 static void force_locale(char *buf, int len)
 {
-    char *saved_locale = setlocale(LC_ALL, NULL);
+    const char *saved_locale = setlocale(LC_ALL, NULL);
 
     if (!saved_locale) {
         *buf = '\0';
@@ -501,7 +834,7 @@ static void force_locale(char *buf, int len)
     setlocale(LC_NUMERIC, "POSIX");
 }
 
-static void restore_locale(char *buf)
+static void restore_locale(const char *buf)
 {
     setlocale(LC_ALL, buf);
 }
@@ -521,6 +854,12 @@ static int dstr_printf(struct dstr *str, const char *fmt, ...)
     va_start(ap, fmt);
     va_copy(aq, ap);
     len = vsnprintf(NULL, 0, fmt, ap);
+    if (len < 0) {
+        va_end(ap);
+        va_end(aq);
+        restore_locale(saved_locale);
+        return -EINVAL;
+    }
     if (dstr_ensure(str, str->used_len + len + 1) < 0) {
         va_end(ap);
         va_end(aq);
@@ -610,7 +949,7 @@ void pdf_clear_err(struct pdf_doc *pdf)
     pdf->errval = 0;
 }
 
-static int pdf_get_errval(struct pdf_doc *pdf)
+static int pdf_get_errval(const struct pdf_doc *pdf)
 {
     if (!pdf)
         return 0;
@@ -644,10 +983,19 @@ static int pdf_append_object(struct pdf_doc *pdf, struct pdf_object *obj)
 
 static void pdf_object_destroy(struct pdf_object *object)
 {
+    if (!object)
+        return;
     switch (object->type) {
     case OBJ_stream:
     case OBJ_image:
         dstr_free(&object->stream.stream);
+        break;
+    case OBJ_font:
+        free(object->font.cmap_data);
+        free(object->font.hmtx_data);
+        break;
+    case OBJ_cid_font:
+        free(object->cid_font.glyph_widths);
         break;
     case OBJ_page:
         flexarray_clear(&object->page.children);
@@ -658,6 +1006,9 @@ static void pdf_object_destroy(struct pdf_object *object)
         break;
     case OBJ_bookmark:
         flexarray_clear(&object->bookmark.children);
+        break;
+    case OBJ_link:
+        free(object->link.uri);
         break;
     }
     free(object);
@@ -682,6 +1033,7 @@ static struct pdf_object *pdf_add_object(struct pdf_doc *pdf, int type)
 
     if (pdf_append_object(pdf, obj) < 0) {
         free(obj);
+        pdf_set_err(pdf, -ENOMEM, "Unable to store object of type %d", type);
         return NULL;
     }
 
@@ -692,25 +1044,17 @@ static void pdf_del_object(struct pdf_doc *pdf, struct pdf_object *obj)
 {
     int type = obj->type;
     flexarray_set(&pdf->objects, obj->index, NULL);
-    if (pdf->last_objects[type] == obj) {
-        pdf->last_objects[type] = NULL;
-        for (int i = 0; i < flexarray_size(&pdf->objects); i++) {
-            struct pdf_object *o = pdf_get_object(pdf, i);
-            if (o && o->type == type)
-                pdf->last_objects[type] = o;
-        }
-    }
 
-    if (pdf->first_objects[type] == obj) {
-        pdf->first_objects[type] = NULL;
-        for (int i = 0; i < flexarray_size(&pdf->objects); i++) {
-            struct pdf_object *o = pdf_get_object(pdf, i);
-            if (o && o->type == type) {
-                pdf->first_objects[type] = o;
-                break;
-            }
-        }
-    }
+    /* Unlink from the per-type doubly-linked list */
+    if (obj->prev)
+        obj->prev->next = obj->next;
+    if (obj->next)
+        obj->next->prev = obj->prev;
+
+    if (pdf->last_objects[type] == obj)
+        pdf->last_objects[type] = obj->prev;
+    if (pdf->first_objects[type] == obj)
+        pdf->first_objects[type] = obj->next;
 
     pdf_object_destroy(obj);
 }
@@ -755,7 +1099,7 @@ struct pdf_doc *pdf_create(float width, float height,
         time_t now = time(NULL);
         struct tm tm;
 #ifdef _WIN32
-        struct tm *tmp;
+        const struct tm *tmp;
         tmp = localtime(&now);
         tm = *tmp;
 #else
@@ -832,6 +1176,22 @@ int pdf_set_font(struct pdf_doc *pdf, const char *font)
 {
     struct pdf_object *obj;
     int last_index = 0;
+    bool found = false;
+
+    // PDF requires one of the 14 standard fonts to be used, so check that
+    // the font name is valid and canonicalise it to the correct case if it is
+    for (size_t i = 0; i < sizeof(valid_fonts) / sizeof(valid_fonts[0]);
+         i++) {
+        if (strcasecmp(font, valid_fonts[i]) == 0) {
+            font = valid_fonts[i];
+            found = true;
+            break;
+        }
+    }
+
+    if (!found) {
+        return pdf_set_err(pdf, -EINVAL, "Invalid font name '%s'", font);
+    }
 
     /* See if we've used this font before */
     for (obj = pdf_find_first_object(pdf, OBJ_font); obj; obj = obj->next) {
@@ -853,6 +1213,360 @@ int pdf_set_font(struct pdf_doc *pdf, const char *font)
     pdf->current_font = obj;
 
     return 0;
+}
+
+const char *pdf_set_font_ttf(struct pdf_doc *pdf, const char *path)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        pdf_set_err(pdf, -errno, "Unable to open font file '%s': %s", path,
+                    strerror(errno));
+        return NULL;
+    }
+    const char *res = pdf_set_font_ttf_file(pdf, fp, path);
+    fclose(fp);
+    return res;
+}
+
+const char *pdf_set_font_ttf_file(struct pdf_doc *pdf, FILE *fp,
+                                  const char *path)
+{
+    uint8_t *font_data;
+    size_t font_data_len;
+    struct pdf_object *font_obj, *descriptor_obj, *stream_obj, *cid_obj;
+    int last_font_index = 0;
+    uint32_t sfVersion;
+    uint32_t head_len = 0, hhea_len = 0, hmtx_len = 0;
+    uint32_t cmap_len = 0, os2_len = 0, post_len = 0, name_len = 0;
+    const uint8_t *head, *hhea, *hmtx, *cmap, *os2, *post, *name_table;
+    uint16_t units_per_em, numberOfHMetrics;
+    int16_t xMin, yMin, xMax, yMax;
+    uint16_t macStyle;
+    int16_t ascender, descender;
+    int16_t cap_height_val, ascender_os2, descender_os2;
+    uint16_t fs_selection;
+    float ascent, descent, cap_height, italic_angle, stem_v;
+    int flags;
+    char font_name[64];
+    fseek(fp, 0, SEEK_END);
+    long fsize = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (fsize < 0) {
+        pdf_set_err(pdf, -errno, "Unable to stat font file '%s': %s", path,
+                    strerror(errno));
+        return NULL;
+    }
+    font_data_len = (size_t)fsize;
+    font_data = (uint8_t *)malloc(font_data_len);
+    if (!font_data) {
+        pdf_set_err(pdf, -ENOMEM,
+                    "Unable to allocate %zu bytes for font '%s'",
+                    font_data_len, path);
+        return NULL;
+    }
+    if (fread(font_data, 1, font_data_len, fp) != font_data_len) {
+        free(font_data);
+        pdf_set_err(pdf, -EIO, "Unable to read font file '%s'", path);
+        return NULL;
+    }
+
+    if (font_data_len < 12) {
+        free(font_data);
+        pdf_set_err(pdf, -EINVAL,
+                    "Font file '%s' is too small to be a TrueType font",
+                    path);
+        return NULL;
+    }
+    sfVersion = ttf_be32(font_data);
+    // TrueType fonts have sfVersion 0x00010000 or 'true' (0x74727565)
+    if (sfVersion != 0x00010000u && sfVersion != 0x74727565u) {
+        free(font_data);
+        pdf_set_err(pdf, -EINVAL,
+                    "File '%s' is not a TrueType font (version 0x%08x)", path,
+                    sfVersion);
+        return NULL;
+    }
+
+    head = ttf_find_table(font_data, font_data_len, "head", &head_len);
+    hhea = ttf_find_table(font_data, font_data_len, "hhea", &hhea_len);
+    hmtx = ttf_find_table(font_data, font_data_len, "hmtx", &hmtx_len);
+    cmap = ttf_find_table(font_data, font_data_len, "cmap", &cmap_len);
+    os2 = ttf_find_table(font_data, font_data_len, "OS/2", &os2_len);
+    post = ttf_find_table(font_data, font_data_len, "post", &post_len);
+    name_table = ttf_find_table(font_data, font_data_len, "name", &name_len);
+
+    if (!head || head_len < 54 || !hhea || hhea_len < 36 || !hmtx || !cmap) {
+        free(font_data);
+        pdf_set_err(pdf, -EINVAL,
+                    "Font '%s' is missing required TrueType tables", path);
+        return NULL;
+    }
+
+    // Parse head table
+    units_per_em = ttf_be16(head + 18);
+    xMin = ttf_bes16(head + 36);
+    yMin = ttf_bes16(head + 38);
+    xMax = ttf_bes16(head + 40);
+    yMax = ttf_bes16(head + 42);
+    macStyle = ttf_be16(head + 44);
+    if (units_per_em == 0) {
+        free(font_data);
+        pdf_set_err(pdf, -EINVAL, "Font '%s' has zero units_per_em", path);
+        return NULL;
+    }
+
+    // Parse hhea table
+    ascender = ttf_bes16(hhea + 4);
+    descender = ttf_bes16(hhea + 6);
+    numberOfHMetrics = ttf_be16(hhea + 34);
+
+    // Parse OS/2 table (optional, provides better metrics when available)
+    cap_height_val = 0;
+    ascender_os2 = 0;
+    descender_os2 = 0;
+    fs_selection = 0;
+    if (os2 && os2_len >= 78) {
+        uint16_t os2_version = ttf_be16(os2);
+        fs_selection = ttf_be16(os2 + 62);
+        ascender_os2 = ttf_bes16(os2 + 68);  // sTypoAscender
+        descender_os2 = ttf_bes16(os2 + 70); // sTypoDescender
+        if (os2_version >= 2 && os2_len >= 90)
+            cap_height_val = ttf_bes16(os2 + 88); // sCapHeight
+    }
+
+    // Compute ascent, descent, cap height in PDF units (1000/em)
+    ascent = (float)(ascender_os2 != 0 ? ascender_os2 : ascender) * 1000.0f /
+             (float)units_per_em;
+    descent = (float)(descender_os2 != 0 ? descender_os2 : descender) *
+              1000.0f / (float)units_per_em;
+    cap_height = cap_height_val != 0
+                     ? (float)cap_height_val * 1000.0f / (float)units_per_em
+                     : ascent * 0.7f;
+
+    // Parse post table for italic angle (16.16 fixed-point)
+    italic_angle = 0.0f;
+    if (post && post_len >= 12) {
+        int32_t ia_fixed = (int32_t)ttf_be32(post + 4);
+        italic_angle = (float)ia_fixed / 65536.0f;
+    }
+
+    // Compute font descriptor flags
+    // Bit 6 (value 32): Nonsymbolic -- standard latin font
+    // Bit 7 (value 64): Italic
+    // Bit 1 (value  1): FixedPitch
+    flags = 32; // Nonsymbolic
+    if ((macStyle & 2u) || (fs_selection & 1u) || italic_angle != 0.0f)
+        flags |= 64; // Italic
+    if (post && post_len >= 16 && ttf_be32(post + 12))
+        flags |= 1; // FixedPitch
+
+    // Approximate StemV (vertical stem width) from weight
+    stem_v = (macStyle & 1u) ? 120.0f : 80.0f;
+
+    // Extract PostScript name from the name table, fall back to filename
+    font_name[0] = '\0';
+    if (name_table && name_len > 0)
+        ttf_extract_name(name_table, (size_t)name_len, font_name,
+                         sizeof(font_name));
+    if (font_name[0] == '\0') {
+        const char *base = strrchr(path, '/');
+        const char *name_src = base ? base + 1 : path;
+        strncpy(font_name, name_src, sizeof(font_name) - 1);
+        font_name[sizeof(font_name) - 1] = '\0';
+        char *dot = strrchr(font_name, '.');
+        if (dot)
+            *dot = '\0';
+    }
+    /* The name is written out as a PDF name object */
+    for (char *p = font_name; *p; p++)
+        if (*p <= ' ' || *p > '~' || strchr("()<>[]{}/%#", *p))
+            *p = '_';
+
+    // Check whether this TTF font has already been loaded (reuse if so)
+    for (struct pdf_object *obj = pdf_find_first_object(pdf, OBJ_font); obj;
+         obj = obj->next) {
+        if (obj->font.is_ttf && strcmp(obj->font.name, font_name) == 0) {
+            free(font_data);
+            pdf->current_font = obj;
+            return obj->font.name;
+        }
+        last_font_index = obj->font.index;
+    }
+
+    // Find the best cmap format-4 subtable and make a copy for runtime
+    // lookups
+    uint16_t cmap_subtable_len = 0;
+    const uint8_t *cmap_subtable =
+        ttf_find_cmap_subtable(cmap, (size_t)cmap_len, &cmap_subtable_len);
+    if (!cmap_subtable || cmap_subtable_len == 0 ||
+        cmap_subtable_len > font_data_len) {
+        free(font_data);
+        pdf_set_err(pdf, -EINVAL, "Font '%s' has no usable cmap subtable",
+                    path);
+        return NULL;
+    }
+    uint8_t *cmap_copy = (uint8_t *)malloc(cmap_subtable_len);
+    if (!cmap_copy) {
+        free(font_data);
+        pdf_set_err(pdf, -ENOMEM,
+                    "Unable to allocate cmap subtable for font '%s'", path);
+        return NULL;
+    }
+    // ensure subtable fits in cmap bounds safely before blind copy
+    if (cmap_subtable_len > (cmap + cmap_len) - cmap_subtable) {
+        free(cmap_copy);
+        free(font_data);
+        pdf_set_err(pdf, -EINVAL, "Font '%s' cmap subtable length invalid",
+                    path);
+        return NULL;
+    }
+    memcpy(cmap_copy, cmap_subtable, cmap_subtable_len);
+
+    if (hmtx_len == 0 || hmtx_len > font_data_len) {
+        free(cmap_copy);
+        free(font_data);
+        pdf_set_err(pdf, -EINVAL, "Font '%s' has invalid hmtx_len", path);
+        return NULL;
+    }
+
+    // Make a copy of the hmtx table for runtime advance-width lookups
+    uint8_t *hmtx_copy = (uint8_t *)malloc(hmtx_len);
+    if (!hmtx_copy) {
+        free(cmap_copy);
+        free(font_data);
+        pdf_set_err(pdf, -ENOMEM,
+                    "Unable to allocate hmtx table for font '%s'", path);
+        return NULL;
+    }
+    memcpy(hmtx_copy, hmtx, hmtx_len);
+
+    // Build the glyph-width array for the CIDFont /W entry.
+    // Widths are in PDF thousandths-of-em units.  We store one entry per
+    // glyph ID in 0..numberOfHMetrics-1; glyphs beyond that share the last
+    // advance width (/DW).
+    if (numberOfHMetrics == 0 || numberOfHMetrics > font_data_len / 2) {
+        free(hmtx_copy);
+        free(cmap_copy);
+        free(font_data);
+        pdf_set_err(pdf, -EINVAL, "Font '%s' has invalid numberOfHMetrics",
+                    path);
+        return NULL;
+    }
+    uint16_t *glyph_widths =
+        (uint16_t *)calloc(numberOfHMetrics, sizeof(uint16_t));
+    if (!glyph_widths) {
+        free(hmtx_copy);
+        free(cmap_copy);
+        free(font_data);
+        pdf_set_err(pdf, -ENOMEM,
+                    "Unable to allocate glyph widths for font '%s'", path);
+        return NULL;
+    }
+    for (uint16_t g = 0; g < numberOfHMetrics; g++) {
+        uint16_t advance =
+            ttf_hmtx_advance(hmtx, hmtx_len, g, numberOfHMetrics);
+        glyph_widths[g] =
+            (uint16_t)((unsigned)advance * 1000u / (unsigned)units_per_em);
+    }
+    // Default width = advance of the last hmtx entry (applies to all glyphs
+    // beyond numberOfHMetrics)
+    int default_width = (int)glyph_widths[numberOfHMetrics - 1];
+
+    // Create the embedded font file stream
+    stream_obj = pdf_add_object(pdf, OBJ_stream);
+    if (!stream_obj) {
+        free(glyph_widths);
+        free(hmtx_copy);
+        free(cmap_copy);
+        free(font_data);
+        return NULL;
+    }
+    dstr_printf(&stream_obj->stream.stream,
+                "<<\r\n"
+                "  /Length %zu\r\n"
+                "  /Length1 %zu\r\n"
+                ">>stream\r\n",
+                font_data_len, font_data_len);
+    if (dstr_append_data(&stream_obj->stream.stream, font_data,
+                         font_data_len) < 0) {
+        free(glyph_widths);
+        free(hmtx_copy);
+        free(cmap_copy);
+        free(font_data);
+        pdf_set_err(pdf, -ENOMEM, "Unable to allocate font stream data");
+        return NULL;
+    }
+    dstr_append(&stream_obj->stream.stream, "\r\nendstream\r\n");
+    free(font_data);
+
+    // Create the font descriptor object
+    descriptor_obj = pdf_add_object(pdf, OBJ_font_descriptor);
+    if (!descriptor_obj) {
+        free(glyph_widths);
+        free(hmtx_copy);
+        free(cmap_copy);
+        return NULL;
+    }
+    strncpy(descriptor_obj->font_descriptor.font_name, font_name,
+            sizeof(descriptor_obj->font_descriptor.font_name) - 1);
+    descriptor_obj->font_descriptor
+        .font_name[sizeof(descriptor_obj->font_descriptor.font_name) - 1] =
+        '\0';
+    descriptor_obj->font_descriptor.flags = flags;
+    descriptor_obj->font_descriptor.bbox[0] =
+        (float)xMin * 1000.0f / (float)units_per_em;
+    descriptor_obj->font_descriptor.bbox[1] =
+        (float)yMin * 1000.0f / (float)units_per_em;
+    descriptor_obj->font_descriptor.bbox[2] =
+        (float)xMax * 1000.0f / (float)units_per_em;
+    descriptor_obj->font_descriptor.bbox[3] =
+        (float)yMax * 1000.0f / (float)units_per_em;
+    descriptor_obj->font_descriptor.italic_angle = italic_angle;
+    descriptor_obj->font_descriptor.ascent = ascent;
+    descriptor_obj->font_descriptor.descent = descent;
+    descriptor_obj->font_descriptor.cap_height = cap_height;
+    descriptor_obj->font_descriptor.stem_v = stem_v;
+    descriptor_obj->font_descriptor.font_file_index = stream_obj->index;
+
+    // Create the CIDFont (Type2) descendant object
+    cid_obj = pdf_add_object(pdf, OBJ_cid_font);
+    if (!cid_obj) {
+        free(glyph_widths);
+        free(hmtx_copy);
+        free(cmap_copy);
+        return NULL;
+    }
+    strncpy(cid_obj->cid_font.font_name, font_name,
+            sizeof(cid_obj->cid_font.font_name) - 1);
+    cid_obj->cid_font.font_name[sizeof(cid_obj->cid_font.font_name) - 1] =
+        '\0';
+    cid_obj->cid_font.descriptor_index = descriptor_obj->index;
+    cid_obj->cid_font.default_width = default_width;
+    cid_obj->cid_font.glyph_widths = glyph_widths;
+    cid_obj->cid_font.num_h_metrics = numberOfHMetrics;
+
+    // Create the Type0 (composite) font dictionary object
+    font_obj = pdf_add_object(pdf, OBJ_font);
+    if (!font_obj) {
+        free(hmtx_copy);
+        free(cmap_copy);
+        return NULL;
+    }
+    strncpy(font_obj->font.name, font_name, sizeof(font_obj->font.name) - 1);
+    font_obj->font.name[sizeof(font_obj->font.name) - 1] = '\0';
+    font_obj->font.index = last_font_index + 1;
+    font_obj->font.is_ttf = true;
+    font_obj->font.cmap_data = cmap_copy;
+    font_obj->font.cmap_data_len = cmap_subtable_len;
+    font_obj->font.hmtx_data = hmtx_copy;
+    font_obj->font.hmtx_data_len = hmtx_len;
+    font_obj->font.num_h_metrics = numberOfHMetrics;
+    font_obj->font.units_per_em = units_per_em;
+    font_obj->font.descriptor_index = descriptor_obj->index;
+    font_obj->font.cid_font_index = cid_obj->index;
+
+    pdf->current_font = font_obj;
+    return font_obj->font.name;
 }
 
 struct pdf_object *pdf_append_page(struct pdf_doc *pdf)
@@ -917,7 +1631,61 @@ static int pdf_get_bookmark_count(const struct pdf_object *obj)
     return count;
 }
 
-static int pdf_save_object(struct pdf_doc *pdf, FILE *fp, int index)
+/* Forward declarations for encryption helpers used by
+ * pdf_save_object_internal
+ */
+#define PDF_CRYPT_KEY_LEN 5 /* 40-bit key = 5 bytes */
+struct pdf_crypt {
+    uint8_t file_key[PDF_CRYPT_KEY_LEN];
+};
+static bool pdf_crypt_write_string(const struct pdf_crypt *crypt,
+                                   int obj_index, const char *str, FILE *fp);
+static bool pdf_crypt_write_stream(const struct pdf_crypt *crypt,
+                                   int obj_index, const struct dstr *stream,
+                                   FILE *fp);
+static void pdf_crypt_data(const struct pdf_crypt *crypt, int obj_index,
+                           uint8_t *data, size_t len);
+
+static void pdf_print_escaped_string(FILE *fp, const char *str)
+{
+    while (*str) {
+        if (*str == '(' || *str == ')' || *str == '\\')
+            fputc('\\', fp);
+        fputc(*str, fp);
+        str++;
+    }
+}
+
+/*
+ * Write a PDF string value to fp.
+ * If crypt is non-NULL, the string is RC4-encrypted and written as
+ * <hexbytes>. Otherwise it is written as a literal (escaped) string (...).
+ * Returns 0 on success, < 0 on error (pdf error is set).
+ */
+static int pdf_write_string_val(struct pdf_doc *pdf, FILE *fp, int obj_index,
+                                const char *str,
+                                const struct pdf_crypt *crypt)
+{
+    if (crypt) {
+        if (!pdf_crypt_write_string(crypt, obj_index, str, fp))
+            return pdf_set_err(pdf, -ENOMEM,
+                               "Out of memory encrypting string");
+    } else {
+        fputc('(', fp);
+        pdf_print_escaped_string(fp, str);
+        fputc(')', fp);
+    }
+    return 0;
+}
+
+/*
+ * Internal object-save routine shared by encrypted and unencrypted paths.
+ * When crypt is NULL the object is written in plain text (PDF literal strings
+ * and raw stream bytes).  When crypt is non-NULL, string values are encrypted
+ * and written as hex strings, and stream payload bytes are RC4-encrypted.
+ */
+static int pdf_save_object_internal(struct pdf_doc *pdf, FILE *fp, int index,
+                                    const struct pdf_crypt *crypt)
 {
     struct pdf_object *object = pdf_get_object(pdf, index);
     if (!object)
@@ -933,32 +1701,53 @@ static int pdf_save_object(struct pdf_doc *pdf, FILE *fp, int index)
     switch (object->type) {
     case OBJ_stream:
     case OBJ_image: {
-        fwrite(dstr_data(&object->stream.stream),
-               dstr_len(&object->stream.stream), 1, fp);
+        if (crypt) {
+            if (!pdf_crypt_write_stream(crypt, index, &object->stream.stream,
+                                        fp))
+                return pdf_set_err(pdf, -ENOMEM,
+                                   "Out of memory encrypting stream %d",
+                                   index);
+        } else {
+            fwrite(dstr_data(&object->stream.stream),
+                   dstr_len(&object->stream.stream), 1, fp);
+        }
         break;
     }
     case OBJ_info: {
-        struct pdf_info *info = object->info;
+        const struct pdf_info *info = object->info;
+        char date[sizeof(info->date) + 2];
+        const struct {
+            const char *key;
+            const char *value;
+        } fields[] = {
+            {"Creator", info->creator},
+            {"Producer", info->producer},
+            {"Title", info->title},
+            {"Author", info->author},
+            {"Subject", info->subject},
+            /* The date requires a "D:" prefix; skip it when empty */
+            {"CreationDate", info->date[0] ? date : ""},
+        };
+        int e;
 
+        snprintf(date, sizeof(date), "D:%s", info->date);
         fprintf(fp, "<<\r\n");
-        if (info->creator[0])
-            fprintf(fp, "  /Creator (%s)\r\n", info->creator);
-        if (info->producer[0])
-            fprintf(fp, "  /Producer (%s)\r\n", info->producer);
-        if (info->title[0])
-            fprintf(fp, "  /Title (%s)\r\n", info->title);
-        if (info->author[0])
-            fprintf(fp, "  /Author (%s)\r\n", info->author);
-        if (info->subject[0])
-            fprintf(fp, "  /Subject (%s)\r\n", info->subject);
-        if (info->date[0])
-            fprintf(fp, "  /CreationDate (D:%s)\r\n", info->date);
+        for (size_t i = 0; i < ARRAY_SIZE(fields); i++) {
+            if (!fields[i].value[0])
+                continue;
+            fprintf(fp, "  /%s ", fields[i].key);
+            if ((e = pdf_write_string_val(pdf, fp, index, fields[i].value,
+                                          crypt)) < 0)
+                return e;
+            fprintf(fp, "\r\n");
+        }
         fprintf(fp, ">>\r\n");
         break;
     }
 
     case OBJ_page: {
-        struct pdf_object *pages = pdf_find_first_object(pdf, OBJ_pages);
+        const struct pdf_object *pages =
+            pdf_find_first_object(pdf, OBJ_pages);
         bool printed_xobjects = false;
 
         fprintf(fp,
@@ -1000,8 +1789,9 @@ static int pdf_save_object(struct pdf_doc *pdf, FILE *fp, int index)
 
         fprintf(fp, "  /Contents [\r\n");
         for (int i = 0; i < flexarray_size(&object->page.children); i++) {
-            struct pdf_object *child =
-                (struct pdf_object *)flexarray_get(&object->page.children, i);
+            const struct pdf_object *child =
+                (const struct pdf_object *)flexarray_get(
+                    &object->page.children, i);
             fprintf(fp, "%d 0 R\r\n", child->index);
         }
         fprintf(fp, "]\r\n");
@@ -1010,8 +1800,9 @@ static int pdf_save_object(struct pdf_doc *pdf, FILE *fp, int index)
             fprintf(fp, "  /Annots [\r\n");
             for (int i = 0; i < flexarray_size(&object->page.annotations);
                  i++) {
-                struct pdf_object *child = (struct pdf_object *)flexarray_get(
-                    &object->page.annotations, i);
+                const struct pdf_object *child =
+                    (const struct pdf_object *)flexarray_get(
+                        &object->page.annotations, i);
                 fprintf(fp, "%d 0 R\r\n", child->index);
             }
             fprintf(fp, "]\r\n");
@@ -1022,7 +1813,8 @@ static int pdf_save_object(struct pdf_doc *pdf, FILE *fp, int index)
     }
 
     case OBJ_bookmark: {
-        struct pdf_object *parent, *other;
+        const struct pdf_object *parent, *other;
+        int e;
 
         parent = object->bookmark.parent;
         if (!parent)
@@ -1033,19 +1825,24 @@ static int pdf_save_object(struct pdf_doc *pdf, FILE *fp, int index)
                 "<<\r\n"
                 "  /Dest [%d 0 R /XYZ 0 %f null]\r\n"
                 "  /Parent %d 0 R\r\n"
-                "  /Title (%s)\r\n",
-                object->bookmark.page->index, pdf->height, parent->index,
-                object->bookmark.name);
+                "  /Title ",
+                object->bookmark.page->index, pdf->height, parent->index);
+        if ((e = pdf_write_string_val(pdf, fp, index, object->bookmark.name,
+                                      crypt)) < 0)
+            return e;
+        fprintf(fp, "\r\n");
         int nchildren = flexarray_size(&object->bookmark.children);
         if (nchildren > 0) {
-            struct pdf_object *f, *l;
-            f = (struct pdf_object *)flexarray_get(&object->bookmark.children,
-                                                   0);
-            l = (struct pdf_object *)flexarray_get(&object->bookmark.children,
-                                                   nchildren - 1);
+            const struct pdf_object *f, *l;
+            f = (const struct pdf_object *)flexarray_get(
+                &object->bookmark.children, 0);
+            l = (const struct pdf_object *)flexarray_get(
+                &object->bookmark.children, nchildren - 1);
             fprintf(fp, "  /First %d 0 R\r\n", f->index);
             fprintf(fp, "  /Last %d 0 R\r\n", l->index);
-            fprintf(fp, "  /Count %d\r\n", pdf_get_bookmark_count(object));
+            fprintf(
+                fp, "  /Count %d\r\n",
+                pdf_get_bookmark_count((const struct pdf_object *)object));
         }
         // Find the previous bookmark with the same parent
         for (other = object->prev;
@@ -1066,7 +1863,7 @@ static int pdf_save_object(struct pdf_doc *pdf, FILE *fp, int index)
     }
 
     case OBJ_outline: {
-        struct pdf_object *first, *last, *cur;
+        const struct pdf_object *first, *last, *cur;
         first = pdf_find_first_object(pdf, OBJ_bookmark);
         last = pdf_find_last_object(pdf, OBJ_bookmark);
 
@@ -1074,8 +1871,10 @@ static int pdf_save_object(struct pdf_doc *pdf, FILE *fp, int index)
             int count = 0;
             cur = first;
             while (cur) {
-                if (!cur->bookmark.parent)
+                if (!cur->bookmark.parent) {
                     count += pdf_get_bookmark_count(cur) + 1;
+                    last = cur;
+                }
                 cur = cur->next;
             }
 
@@ -1093,14 +1892,92 @@ static int pdf_save_object(struct pdf_doc *pdf, FILE *fp, int index)
     }
 
     case OBJ_font:
+        if (object->font.is_ttf) {
+            // Type0 (composite) font using Identity-H encoding so that
+            // arbitrary Unicode text can be represented as 2-byte glyph IDs.
+            fprintf(fp,
+                    "<<\r\n"
+                    "  /Type /Font\r\n"
+                    "  /Subtype /Type0\r\n"
+                    "  /BaseFont /%s\r\n"
+                    "  /Encoding /Identity-H\r\n"
+                    "  /DescendantFonts [%d 0 R]\r\n"
+                    ">>\r\n",
+                    object->font.name, object->font.cid_font_index);
+        } else {
+            fprintf(fp,
+                    "<<\r\n"
+                    "  /Type /Font\r\n"
+                    "  /Subtype /Type1\r\n"
+                    "  /BaseFont /%s\r\n"
+                    "  /Encoding /WinAnsiEncoding\r\n"
+                    ">>\r\n",
+                    object->font.name);
+        }
+        break;
+
+    case OBJ_cid_font: {
+        int e;
+
+        // CIDFontType2 descendant for the Type0 font.
+        // /W specifies per-glyph advance widths in thousandths-of-em for
+        // glyph IDs 0 .. num_h_metrics-1; remaining glyphs use /DW.
+        // The CIDSystemInfo strings must be encrypted like any other
+        // string object when encryption is enabled.
         fprintf(fp,
                 "<<\r\n"
                 "  /Type /Font\r\n"
-                "  /Subtype /Type1\r\n"
+                "  /Subtype /CIDFontType2\r\n"
                 "  /BaseFont /%s\r\n"
-                "  /Encoding /WinAnsiEncoding\r\n"
+                "  /CIDSystemInfo <<\r\n"
+                "    /Registry ",
+                object->cid_font.font_name);
+        if ((e = pdf_write_string_val(pdf, fp, index, "Adobe", crypt)) < 0)
+            return e;
+        fprintf(fp, "\r\n    /Ordering ");
+        if ((e = pdf_write_string_val(pdf, fp, index, "Identity", crypt)) < 0)
+            return e;
+        fprintf(fp,
+                "\r\n"
+                "    /Supplement 0\r\n"
+                "  >>\r\n"
+                "  /DW %d\r\n"
+                "  /W [0 [",
+                object->cid_font.default_width);
+        for (uint16_t g = 0; g < object->cid_font.num_h_metrics; g++)
+            fprintf(fp, " %d", (int)object->cid_font.glyph_widths[g]);
+        fprintf(fp,
+                " ]]\r\n"
+                "  /FontDescriptor %d 0 R\r\n"
+                "  /CIDToGIDMap /Identity\r\n"
                 ">>\r\n",
-                object->font.name);
+                object->cid_font.descriptor_index);
+        break;
+    }
+
+    case OBJ_font_descriptor:
+        fprintf(
+            fp,
+            "<<\r\n"
+            "  /Type /FontDescriptor\r\n"
+            "  /FontName /%s\r\n"
+            "  /Flags %d\r\n"
+            "  /FontBBox [%g %g %g %g]\r\n"
+            "  /ItalicAngle %g\r\n"
+            "  /Ascent %g\r\n"
+            "  /Descent %g\r\n"
+            "  /CapHeight %g\r\n"
+            "  /StemV %g\r\n"
+            "  /FontFile2 %d 0 R\r\n"
+            ">>\r\n",
+            object->font_descriptor.font_name, object->font_descriptor.flags,
+            object->font_descriptor.bbox[0], object->font_descriptor.bbox[1],
+            object->font_descriptor.bbox[2], object->font_descriptor.bbox[3],
+            object->font_descriptor.italic_angle,
+            object->font_descriptor.ascent, object->font_descriptor.descent,
+            object->font_descriptor.cap_height,
+            object->font_descriptor.stem_v,
+            object->font_descriptor.font_file_index);
         break;
 
     case OBJ_pages: {
@@ -1109,7 +1986,8 @@ static int pdf_save_object(struct pdf_doc *pdf, FILE *fp, int index)
         fprintf(fp, "<<\r\n"
                     "  /Type /Pages\r\n"
                     "  /Kids [ ");
-        for (struct pdf_object *page = pdf_find_first_object(pdf, OBJ_page);
+        for (const struct pdf_object *page =
+                 pdf_find_first_object(pdf, OBJ_page);
              page; page = page->next) {
             npages++;
             fprintf(fp, "%d 0 R ", page->index);
@@ -1121,8 +1999,10 @@ static int pdf_save_object(struct pdf_doc *pdf, FILE *fp, int index)
     }
 
     case OBJ_catalog: {
-        struct pdf_object *outline = pdf_find_first_object(pdf, OBJ_outline);
-        struct pdf_object *pages = pdf_find_first_object(pdf, OBJ_pages);
+        const struct pdf_object *outline =
+            pdf_find_first_object(pdf, OBJ_outline);
+        const struct pdf_object *pages =
+            pdf_find_first_object(pdf, OBJ_pages);
 
         fprintf(fp, "<<\r\n"
                     "  /Type /Catalog\r\n");
@@ -1144,12 +2024,22 @@ static int pdf_save_object(struct pdf_doc *pdf, FILE *fp, int index)
                 "  /Type /Annot\r\n"
                 "  /Subtype /Link\r\n"
                 "  /Rect [%f %f %f %f]\r\n"
-                "  /Dest [%u 0 R /XYZ %f %f null]\r\n"
-                "  /Border [0 0 0]\r\n"
-                ">>\r\n",
+                "  /Border [0 0 0]\r\n",
                 object->link.llx, object->link.lly, object->link.urx,
-                object->link.ury, object->link.target_page->index,
-                object->link.target_x, object->link.target_y);
+                object->link.ury);
+        if (object->link.uri) {
+            int e;
+            fprintf(fp, "  /A <</Type /Action /S /URI /URI ");
+            if ((e = pdf_write_string_val(pdf, fp, index, object->link.uri,
+                                          crypt)) < 0)
+                return e;
+            fprintf(fp, ">>\r\n");
+        } else {
+            fprintf(fp, "  /Dest [%d 0 R /XYZ %f %f null]\r\n",
+                    object->link.target_page->index, object->link.target_x,
+                    object->link.target_y);
+        }
+        fprintf(fp, ">>\r\n");
         break;
     }
 
@@ -1175,59 +2065,435 @@ static uint64_t hash(uint64_t hash, const void *data, size_t len)
     return hash;
 }
 
-int pdf_save_file(struct pdf_doc *pdf, FILE *fp)
+/* ========== PDF Standard Security Handler (Rev 2, 40-bit RC4) ========== */
+
+/* Standard padding string defined in the PDF specification */
+static const uint8_t pdf_crypt_padding[32] = {
+    0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E,
+    0x56, 0xFF, 0xFA, 0x01, 0x08, 0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68,
+    0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A};
+
+/* ----- MD5 ----------------------------------------------------------------
+ */
+
+#define PDF_MD5_ROTL(x, n) (((x) << (n)) | ((x) >> (32 - (n))))
+
+static void pdf_md5(const uint8_t *data, size_t len, uint8_t digest[16])
 {
-    struct pdf_object *obj;
+    static const uint32_t T[64] = {
+        0xd76aa478u, 0xe8c7b756u, 0x242070dbu, 0xc1bdceeeu, 0xf57c0fafu,
+        0x4787c62au, 0xa8304613u, 0xfd469501u, 0x698098d8u, 0x8b44f7afu,
+        0xffff5bb1u, 0x895cd7beu, 0x6b901122u, 0xfd987193u, 0xa679438eu,
+        0x49b40821u, 0xf61e2562u, 0xc040b340u, 0x265e5a51u, 0xe9b6c7aau,
+        0xd62f105du, 0x02441453u, 0xd8a1e681u, 0xe7d3fbc8u, 0x21e1cde6u,
+        0xc33707d6u, 0xf4d50d87u, 0x455a14edu, 0xa9e3e905u, 0xfcefa3f8u,
+        0x676f02d9u, 0x8d2a4c8au, 0xfffa3942u, 0x8771f681u, 0x6d9d6122u,
+        0xfde5380cu, 0xa4beea44u, 0x4bdecfa9u, 0xf6bb4b60u, 0xbebfbc70u,
+        0x289b7ec6u, 0xeaa127fau, 0xd4ef3085u, 0x04881d05u, 0xd9d4d039u,
+        0xe6db99e5u, 0x1fa27cf8u, 0xc4ac5665u, 0xf4292244u, 0x432aff97u,
+        0xab9423a7u, 0xfc93a039u, 0x655b59c3u, 0x8f0ccc92u, 0xffeff47du,
+        0x85845dd1u, 0x6fa87e4fu, 0xfe2ce6e0u, 0xa3014314u, 0x4e0811a1u,
+        0xf7537e82u, 0xbd3af235u, 0x2ad7d2bbu, 0xeb86d391u};
+    static const uint8_t s[64] = {
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5, 9,  14, 20, 5, 9,  14, 20, 5, 9,  14, 20, 5, 9,  14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21};
+
+    uint32_t a0 = 0x67452301u, b0 = 0xefcdab89u, c0 = 0x98badcfeu,
+             d0 = 0x10325476u;
+
+    /* Process data in 512-bit (64-byte) blocks, with padding */
+    size_t padded = ((len + 8) / 64 + 1) * 64;
+    uint8_t buf[128] = {0}; /* All callers hash at most 76 bytes */
+    memcpy(buf, data, len);
+    buf[len] = 0x80;
+    uint64_t bits = (uint64_t)len * 8;
+    for (int i = 0; i < 8; i++)
+        buf[padded - 8 + i] = (uint8_t)(bits >> (8 * i));
+
+    for (size_t offset = 0; offset < padded; offset += 64) {
+        uint32_t M[16];
+        for (int i = 0; i < 16; i++) {
+            M[i] = (uint32_t)buf[offset + i * 4] |
+                   ((uint32_t)buf[offset + i * 4 + 1] << 8) |
+                   ((uint32_t)buf[offset + i * 4 + 2] << 16) |
+                   ((uint32_t)buf[offset + i * 4 + 3] << 24);
+        }
+        uint32_t A = a0, B = b0, C = c0, D = d0;
+        for (int i = 0; i < 64; i++) {
+            uint32_t F, g;
+            if (i < 16) {
+                F = (B & C) | (~B & D);
+                g = (uint32_t)i;
+            } else if (i < 32) {
+                F = (D & B) | (~D & C);
+                g = (uint32_t)(5 * i + 1) % 16;
+            } else if (i < 48) {
+                F = B ^ C ^ D;
+                g = (uint32_t)(3 * i + 5) % 16;
+            } else {
+                F = C ^ (B | ~D);
+                g = (uint32_t)(7 * i) % 16;
+            }
+            F = F + A + T[i] + M[g];
+            A = D;
+            D = C;
+            C = B;
+            B = B + PDF_MD5_ROTL(F, s[i]);
+        }
+        a0 += A;
+        b0 += B;
+        c0 += C;
+        d0 += D;
+    }
+
+    for (int i = 0; i < 4; i++) {
+        digest[i] = (uint8_t)(a0 >> (8 * i));
+        digest[4 + i] = (uint8_t)(b0 >> (8 * i));
+        digest[8 + i] = (uint8_t)(c0 >> (8 * i));
+        digest[12 + i] = (uint8_t)(d0 >> (8 * i));
+    }
+}
+
+/* ----- RC4 ----------------------------------------------------------------
+ */
+
+static void pdf_rc4(const uint8_t *key, size_t keylen, uint8_t *data,
+                    size_t datalen)
+{
+    uint8_t S[256];
+    uint8_t j = 0;
+    for (int i = 0; i < 256; i++)
+        S[i] = (uint8_t)i;
+    for (int i = 0; i < 256; i++) {
+        j = (uint8_t)((j + S[i] + key[i % keylen]) & 0xff);
+        uint8_t tmp = S[i];
+        S[i] = S[j];
+        S[j] = tmp;
+    }
+    uint8_t ii = 0;
+    j = 0;
+    for (size_t k = 0; k < datalen; k++) {
+        ii = (uint8_t)((ii + 1) & 0xff);
+        j = (uint8_t)((j + S[ii]) & 0xff);
+        uint8_t tmp = S[ii];
+        S[ii] = S[j];
+        S[j] = tmp;
+        data[k] ^= S[(S[ii] + S[j]) & 0xff];
+    }
+}
+
+/* ----- PDF 40-bit encryption key derivation ------------------------------
+ */
+
+/* Pad or truncate password to 32 bytes using the PDF padding string */
+static void pdf_crypt_pad_password(const char *pwd, uint8_t out[32])
+{
+    size_t plen = pwd ? strlen(pwd) : 0;
+    if (plen > 32)
+        plen = 32;
+    if (pwd && plen > 0)
+        memcpy(out, pwd, plen);
+    if (plen < 32)
+        memcpy(out + plen, pdf_crypt_padding, 32 - plen);
+}
+
+/*
+ * Compute the encryption keys for PDF Standard Security Handler Rev. 2.
+ * user_password : the "open" password (may be NULL/"" for no user password)
+ * file_id       : first element of /ID array (exactly 8 bytes)
+ * crypt         : output - encryption context (file key)
+ * out_owner_key : output - 32-byte /O value for the encryption dictionary
+ * out_user_key  : output - 32-byte /U value for the encryption dictionary
+ * permissions   : /P value (signed 32-bit, stored little-endian)
+ */
+static void
+pdf_crypt_compute_keys(const char *user_password, const uint8_t file_id[8],
+                       int32_t permissions, struct pdf_crypt *crypt,
+                       uint8_t out_owner_key[32], uint8_t out_user_key[32])
+{
+    uint8_t padded_user[32];
+    pdf_crypt_pad_password(user_password, padded_user);
+
+    /* Step 1: compute /O (owner key) */
+    /* MD5 of padded user password, take first 5 bytes as RC4 key */
+    uint8_t md5_out[16];
+    pdf_md5(padded_user, 32, md5_out);
+    /* RC4-encrypt the padded user password with the 5-byte key */
+    memcpy(out_owner_key, padded_user, 32);
+    pdf_rc4(md5_out, PDF_CRYPT_KEY_LEN, out_owner_key, 32);
+
+    /* Step 2: compute file encryption key */
+    /* MD5 of: padded_user + owner_key + P (LE 4 bytes) + file_id (8 bytes) */
+    uint8_t key_input[32 + 32 + 4 + 8];
+    memcpy(key_input, padded_user, 32);
+    memcpy(key_input + 32, out_owner_key, 32);
+    key_input[64] = (uint8_t)(permissions & 0xff);
+    key_input[65] = (uint8_t)((permissions & 0xff00) >> 8);
+    key_input[66] = (uint8_t)((permissions & 0xff0000) >> 16);
+    key_input[67] = (uint8_t)((permissions & 0xff000000) >> 24);
+    memcpy(key_input + 68, file_id, 8);
+    pdf_md5(key_input, 32 + 32 + 4 + 8, md5_out);
+    memcpy(crypt->file_key, md5_out, PDF_CRYPT_KEY_LEN);
+
+    /* Step 3: compute /U (user key) */
+    /* RC4-encrypt the padding string with the file encryption key */
+    memcpy(out_user_key, pdf_crypt_padding, 32);
+    pdf_rc4(crypt->file_key, PDF_CRYPT_KEY_LEN, out_user_key, 32);
+}
+
+/*
+ * Derive the per-object RC4 key for object at obj_index (generation 0).
+ * out_key must point to a buffer of at least PDF_CRYPT_KEY_LEN + 5 bytes.
+ * Returns the key length (10 bytes for 40-bit base key).
+ */
+static size_t pdf_crypt_object_key(const struct pdf_crypt *crypt,
+                                   int obj_index, uint8_t out_key[16])
+{
+    uint8_t key_in[PDF_CRYPT_KEY_LEN + 5];
+    memcpy(key_in, crypt->file_key, PDF_CRYPT_KEY_LEN);
+    key_in[PDF_CRYPT_KEY_LEN + 0] = (uint8_t)(obj_index & 0xff);
+    key_in[PDF_CRYPT_KEY_LEN + 1] = (uint8_t)((obj_index >> 8) & 0xff);
+    key_in[PDF_CRYPT_KEY_LEN + 2] = (uint8_t)((obj_index >> 16) & 0xff);
+    key_in[PDF_CRYPT_KEY_LEN + 3] = 0; /* generation number low byte */
+    key_in[PDF_CRYPT_KEY_LEN + 4] = 0; /* generation number high byte */
+    uint8_t md5_out[16];
+    pdf_md5(key_in, sizeof(key_in), md5_out);
+    size_t keylen = PDF_CRYPT_KEY_LEN + 5; /* min(n+5, 16) = 10 for 40-bit */
+    memcpy(out_key, md5_out, keylen);
+    return keylen;
+}
+
+/*
+ * Encrypt (or decrypt - RC4 is symmetric) data in-place for a given object.
+ */
+static void pdf_crypt_data(const struct pdf_crypt *crypt, int obj_index,
+                           uint8_t *data, size_t len)
+{
+    uint8_t key[16];
+    size_t keylen = pdf_crypt_object_key(crypt, obj_index, key);
+    pdf_rc4(key, keylen, data, len);
+}
+
+/*
+ * Encrypt a string and write it to fp as a PDF hex string <hexbytes>.
+ * Returns false on allocation failure (caller should treat the PDF as
+ * invalid).
+ */
+static bool pdf_crypt_write_string(const struct pdf_crypt *crypt,
+                                   int obj_index, const char *str, FILE *fp)
+{
+    size_t slen = strlen(str);
+    uint8_t *buf = (uint8_t *)malloc(slen + 1);
+    if (!buf)
+        return false;
+    memcpy(buf, str, slen);
+    pdf_crypt_data(crypt, obj_index, buf, slen);
+    fputc('<', fp);
+    for (size_t i = 0; i < slen; i++)
+        fprintf(fp, "%02x", buf[i]);
+    fputc('>', fp);
+    free(buf);
+    return true;
+}
+
+/*
+ * Write a stream object (OBJ_stream or OBJ_image) to fp with the stream
+ * content RC4-encrypted.  The dictionary header and endstream trailer are
+ * written verbatim; only the payload bytes are encrypted.
+ * Returns false on allocation failure (content is skipped, not written in
+ * plain text).
+ */
+static bool pdf_crypt_write_stream(const struct pdf_crypt *crypt,
+                                   int obj_index, const struct dstr *stream,
+                                   FILE *fp)
+{
+    const char *raw = stream->data ? stream->data : stream->static_data;
+    size_t total = dstr_len(stream);
+    const char *stream_marker = "stream\r\n";
+    size_t marker_len = strlen(stream_marker);
+    const char *footer = "\r\nendstream\r\n";
+    size_t footer_len = strlen(footer);
+
+    /* Find the first "stream\r\n" — marks the end of the dictionary header */
+    const char *hdr_end = strstr(raw, stream_marker);
+    if (!hdr_end ||
+        total < (size_t)(hdr_end - raw) + marker_len + footer_len) {
+        /* Unexpected format: write empty stream to avoid leaking data */
+        fwrite(raw, 1, (size_t)(hdr_end ? hdr_end - raw + marker_len : 0),
+               fp);
+        fwrite(footer, 1, footer_len, fp);
+        return false;
+    }
+
+    size_t hdr_len = (size_t)(hdr_end - raw) + marker_len;
+    size_t content_len = total - hdr_len - footer_len;
+
+    /* Write the dictionary header unchanged */
+    fwrite(raw, 1, hdr_len, fp);
+
+    /* Encrypt the payload and write it */
+    uint8_t *buf = (uint8_t *)malloc(content_len + 1);
+    if (!buf) {
+        /* Encryption failed due to OOM - skip remaining content to avoid
+         * writing unencrypted stream data */
+        fwrite(footer, 1, footer_len, fp);
+        return false;
+    }
+    memcpy(buf, raw + hdr_len, content_len);
+    pdf_crypt_data(crypt, obj_index, buf, content_len);
+    fwrite(buf, 1, content_len, fp);
+    free(buf);
+
+    /* Write the endstream trailer unchanged */
+    fwrite(footer, 1, footer_len, fp);
+    return true;
+}
+
+/*
+ * Internal implementation used by both pdf_save_file and
+ * pdf_save_file_encrypted.  When crypt is NULL the file is written as a
+ * plain PDF (PDF 1.3).  When crypt is non-NULL the stream and string content
+ * is RC4-encrypted, an encryption dictionary object is appended, and the
+ * trailer references it (PDF 1.4).
+ *
+ * file_id is only used when crypt is non-NULL: it must be the same 8 bytes
+ * that were passed to pdf_crypt_compute_keys, so the trailer /ID element
+ * matches the bytes used for key derivation.
+ */
+static int pdf_save_file_internal(struct pdf_doc *pdf, FILE *fp,
+                                  const struct pdf_crypt *crypt,
+                                  const uint8_t *owner_key,
+                                  const uint8_t *user_key,
+                                  int32_t permissions, const uint8_t *file_id)
+{
     int xref_offset;
     int xref_count = 0;
-    uint64_t id1, id2;
+    uint64_t id2;
     time_t now = time(NULL);
     char saved_locale[32];
 
     force_locale(saved_locale, sizeof(saved_locale));
 
-    fprintf(fp, "%%PDF-1.3\r\n");
+    fprintf(fp, crypt ? "%%PDF-1.4\r\n" : "%%PDF-1.3\r\n");
     /* Hibit bytes */
     fprintf(fp, "%c%c%c%c%c\r\n", 0x25, 0xc7, 0xec, 0x8f, 0xa2);
 
-    /* Dump all the objects & get their file offsets */
+    /* Write all objects (encrypted or plain) */
     for (int i = 0; i < flexarray_size(&pdf->objects); i++)
-        if (pdf_save_object(pdf, fp, i) >= 0)
+        if (pdf_save_object_internal(pdf, fp, i, crypt) >= 0)
             xref_count++;
 
-    /* xref */
+    /* For encrypted output: append the encryption dictionary object */
+    int encrypt_obj_index = flexarray_size(&pdf->objects);
+    int encrypt_obj_offset = 0;
+    if (crypt) {
+        encrypt_obj_offset = ftell(fp);
+        fprintf(fp, "%d 0 obj\r\n", encrypt_obj_index);
+        fprintf(fp, "<<\r\n"
+                    "  /Filter /Standard\r\n"
+                    "  /V 1\r\n"
+                    "  /R 2\r\n"
+                    "  /O <");
+        for (int i = 0; i < 32; i++)
+            fprintf(fp, "%02x", owner_key[i]);
+        fprintf(fp, ">\r\n  /U <");
+        for (int i = 0; i < 32; i++)
+            fprintf(fp, "%02x", user_key[i]);
+        fprintf(fp, ">\r\n  /P %d\r\n", permissions);
+        fprintf(fp, ">>\r\nendobj\r\n");
+        xref_count++;
+    }
+
+    /* Cross-reference table */
     xref_offset = ftell(fp);
     fprintf(fp, "xref\r\n");
     fprintf(fp, "0 %d\r\n", xref_count + 1);
     fprintf(fp, "0000000000 65535 f\r\n");
     for (int i = 0; i < flexarray_size(&pdf->objects); i++) {
-        obj = pdf_get_object(pdf, i);
-        if (obj->type != OBJ_none)
+        const struct pdf_object *obj = pdf_get_object(pdf, i);
+        if (obj && obj->type != OBJ_none)
             fprintf(fp, "%10.10d 00000 n\r\n", obj->offset);
     }
+    if (crypt)
+        fprintf(fp, "%10.10d 00000 n\r\n", encrypt_obj_offset);
 
+    /* Trailer */
+    const struct pdf_object *info_obj = pdf_find_first_object(pdf, OBJ_info);
+    const struct pdf_object *catalog =
+        pdf_find_first_object(pdf, OBJ_catalog);
+    id2 = hash(5381, &now, sizeof(now));
     fprintf(fp,
             "trailer\r\n"
             "<<\r\n"
             "/Size %d\r\n",
             xref_count + 1);
-    obj = pdf_find_first_object(pdf, OBJ_catalog);
-    fprintf(fp, "/Root %d 0 R\r\n", obj->index);
-    obj = pdf_find_first_object(pdf, OBJ_info);
-    fprintf(fp, "/Info %d 0 R\r\n", obj->index);
-    /* Generate document unique IDs */
-    id1 = hash(5381, obj->info, sizeof(struct pdf_info));
-    id1 = hash(id1, &xref_count, sizeof(xref_count));
-    id2 = hash(5381, &now, sizeof(now));
-    fprintf(fp, "/ID [<%16.16" PRIx64 "> <%16.16" PRIx64 ">]\r\n", id1, id2);
-    fprintf(fp, ">>\r\n"
-                "startxref\r\n");
+    fprintf(fp, "/Root %d 0 R\r\n", catalog->index);
+    fprintf(fp, "/Info %d 0 R\r\n", info_obj->index);
+    if (crypt) {
+        fprintf(fp, "/Encrypt %d 0 R\r\n", encrypt_obj_index);
+        /* Write the /ID using the exact file_id bytes used for key derivation
+         * (8 bytes each element). Use same bytes for both elements. */
+        fprintf(fp, "/ID [<");
+        for (int i = 0; i < 8; i++)
+            fprintf(fp, "%02x", file_id[i]);
+        fprintf(fp, "> <");
+        for (int i = 0; i < 8; i++)
+            fprintf(fp, "%02x", file_id[i]);
+        fprintf(fp, ">]\r\n");
+    } else {
+        uint64_t id1;
+        id1 = hash(5381, info_obj->info, sizeof(struct pdf_info));
+        id1 = hash(id1, &xref_count, sizeof(xref_count));
+        fprintf(fp, "/ID [<%016" PRIx64 "> <%016" PRIx64 ">]\r\n", id1, id2);
+    }
+    fprintf(fp, ">>\r\nstartxref\r\n");
     fprintf(fp, "%d\r\n", xref_offset);
     fprintf(fp, "%%%%EOF\r\n");
 
     restore_locale(saved_locale);
-
     return 0;
+}
+
+int pdf_save_file(struct pdf_doc *pdf, FILE *fp)
+{
+    return pdf_save_file_internal(pdf, fp, NULL, NULL, NULL, 0, NULL);
+}
+
+static int pdf_save_file_encrypted(struct pdf_doc *pdf, FILE *fp,
+                                   const char *user_password)
+{
+    /* Pre-count objects (including the encrypt dict) to build the file ID
+     * that is used for key derivation. */
+    int xref_count = 0;
+    for (int i = 0; i < flexarray_size(&pdf->objects); i++) {
+        const struct pdf_object *o = pdf_get_object(pdf, i);
+        if (o && o->type != OBJ_none)
+            xref_count++;
+    }
+    xref_count++; /* for the encryption dictionary object */
+
+    const struct pdf_object *info_obj = pdf_find_first_object(pdf, OBJ_info);
+    uint64_t id1 = hash(5381, info_obj->info, sizeof(struct pdf_info));
+    id1 = hash(id1, &xref_count, sizeof(xref_count));
+
+    /* Convert id1 to 8 bytes big-endian — these are the exact bytes written
+     * to the PDF's /ID first element and used for key derivation. */
+    uint8_t file_id[8];
+    for (int i = 0; i < 8; i++)
+        file_id[i] = (uint8_t)((id1 >> (56 - 8 * i)) & 0xff);
+
+    /* Derive encryption keys */
+    struct pdf_crypt crypt;
+    uint8_t owner_key[32], user_key[32];
+    /* P = -4 (0xFFFFFFFC): all operations permitted once opened */
+    int32_t permissions = -4;
+    pdf_crypt_compute_keys(user_password, file_id, permissions, &crypt,
+                           owner_key, user_key);
+
+    return pdf_save_file_internal(pdf, fp, &crypt, owner_key, user_key,
+                                  permissions, file_id);
 }
 
 int pdf_save(struct pdf_doc *pdf, const char *filename)
@@ -1243,10 +2509,11 @@ int pdf_save(struct pdf_doc *pdf, const char *filename)
 
     e = pdf_save_file(pdf, fp);
 
-    if (fp != stdout)
-        if (fclose(fp) != 0 && e >= 0)
+    if (filename) {
+        if (fclose(fp) != 0)
             return pdf_set_err(pdf, -errno, "Unable to close '%s': %s",
                                filename, strerror(errno));
+    }
 
     return e;
 }
@@ -1282,7 +2549,7 @@ static int pdf_add_stream(struct pdf_doc *pdf, struct pdf_object *page,
 int pdf_add_bookmark(struct pdf_doc *pdf, struct pdf_object *page, int parent,
                      const char *name)
 {
-    struct pdf_object *obj, *outline = NULL;
+    struct pdf_object *obj, *outline = NULL, *parent_obj = NULL;
 
     if (!page)
         page = pdf_find_last_object(pdf, OBJ_page);
@@ -1290,6 +2557,16 @@ int pdf_add_bookmark(struct pdf_doc *pdf, struct pdf_object *page, int parent,
     if (!page)
         return pdf_set_err(pdf, -EINVAL,
                            "Unable to add bookmark, no pages available");
+
+    if (parent >= 0) {
+        parent_obj = pdf_get_object(pdf, parent);
+        if (!parent_obj)
+            return pdf_set_err(pdf, -EINVAL, "Invalid parent ID %d supplied",
+                               parent);
+        if (parent_obj->type != OBJ_bookmark)
+            return pdf_set_err(pdf, -EINVAL, "Parent ID %d is not a bookmark",
+                               parent);
+    }
 
     if (!pdf_find_first_object(pdf, OBJ_outline)) {
         outline = pdf_add_object(pdf, OBJ_outline);
@@ -1307,14 +2584,9 @@ int pdf_add_bookmark(struct pdf_doc *pdf, struct pdf_object *page, int parent,
     strncpy(obj->bookmark.name, name, sizeof(obj->bookmark.name) - 1);
     obj->bookmark.name[sizeof(obj->bookmark.name) - 1] = '\0';
     obj->bookmark.page = page;
-    if (parent >= 0) {
-        struct pdf_object *parent_obj = pdf_get_object(pdf, parent);
-        if (!parent_obj)
-            return pdf_set_err(pdf, -EINVAL, "Invalid parent ID %d supplied",
-                               parent);
-        obj->bookmark.parent = parent_obj;
+    obj->bookmark.parent = parent_obj;
+    if (parent_obj)
         flexarray_append(&parent_obj->bookmark.children, obj);
-    }
 
     return obj->index;
 }
@@ -1353,13 +2625,49 @@ int pdf_add_link(struct pdf_doc *pdf, struct pdf_object *page, float x,
     return obj->index;
 }
 
+/* Add an external URI link annotation over the given rectangle */
+static int pdf_add_uri_link(struct pdf_doc *pdf, struct pdf_object *page,
+                            float x, float y, float width, float height,
+                            const char *uri, size_t len)
+{
+    struct pdf_object *obj;
+
+    if (!page)
+        page = pdf_find_last_object(pdf, OBJ_page);
+
+    if (!page)
+        return pdf_set_err(pdf, -EINVAL,
+                           "Unable to add link, no pages available");
+
+    char *copy = (char *)malloc(len + 1);
+    if (!copy)
+        return pdf_set_err(pdf, -ENOMEM, "Unable to allocate URI");
+
+    obj = pdf_add_object(pdf, OBJ_link);
+    if (!obj) {
+        free(copy);
+        return pdf->errval;
+    }
+
+    obj->link.uri = copy;
+    memcpy(obj->link.uri, uri, len);
+    obj->link.uri[len] = '\0';
+    obj->link.llx = x;
+    obj->link.lly = y;
+    obj->link.urx = x + width;
+    obj->link.ury = y + height;
+    flexarray_append(&page->page.annotations, obj);
+
+    return obj->index;
+}
+
 static int utf8_to_utf32(const char *utf8, int len, uint32_t *utf32)
 {
     uint32_t ch;
     uint8_t mask;
 
     if (len <= 0 || !utf8 || !utf32)
-        return -EINVAL;
+        return -ENOSPC;
 
     ch = *(uint8_t *)utf8;
     if ((ch & 0x80) == 0) {
@@ -1387,11 +2695,50 @@ static int utf8_to_utf32(const char *utf8, int len, uint32_t *utf32)
         else
             ch |= ((uint32_t)(*utf8++) & 0x3f) << shift;
     }
+    if (!ch) /* Overlong encoded nul */
+        return -EINVAL;
 
     *utf32 = ch;
 
     return len;
 }
+
+/* The *some* minimal UTF-8 characters > 255 that we support, and their
+ * WinAnsiEncoding values. See Appendix D of
+ * https://opensource.adobe.com/dc-acrobat-sdk-docs/pdfstandards/pdfreference1.7old.pdf
+ */
+static const struct {
+    uint16_t codepoint;
+    uint8_t encoding;
+} win_ansi_encoding[] = {
+    {0x152, 0214},  // Latin Capital Ligature OE
+    {0x153, 0234},  // Latin Small Ligature oe
+    {0x160, 0212},  // Latin Capital Letter S with caron
+    {0x161, 0232},  // Latin Small Letter S with caron
+    {0x178, 0237},  // Latin Capital Letter y with diaeresis
+    {0x17d, 0216},  // Latin Capital Letter Z with caron
+    {0x17e, 0236},  // Latin Small Letter Z with caron
+    {0x192, 0203},  // Latin Small Letter F with hook
+    {0x2c6, 0210},  // Modifier Letter Circumflex Accent
+    {0x2dc, 0230},  // Small Tilde
+    {0x2013, 0226}, // Endash
+    {0x2014, 0227}, // Emdash
+    {0x2018, 0221}, // Left Single Quote
+    {0x2019, 0222}, // Right Single Quote
+    {0x201a, 0202}, // Single low-9 Quotation Mark
+    {0x201c, 0223}, // Left Double Quote
+    {0x201d, 0224}, // Right Double Quote
+    {0x201e, 0204}, // Double low-9 Quotation Mark
+    {0x2020, 0206}, // Dagger
+    {0x2021, 0207}, // Double Dagger
+    {0x2022, 0225}, // Bullet
+    {0x2026, 0205}, // Horizontal Ellipsis
+    {0x2030, 0211}, // Per Mille Sign
+    {0x2039, 0213}, // Single Left-pointing Angle Quotation Mark
+    {0x203a, 0233}, // Single Right-pointing Angle Quotation Mark
+    {0x20ac, 0200}, // Euro
+    {0x2122, 0231}, // Trade Mark Sign
+};
 
 static int utf8_to_pdfencoding(struct pdf_doc *pdf, const char *utf8, int len,
                                uint8_t *res)
@@ -1407,100 +2754,17 @@ static int utf8_to_pdfencoding(struct pdf_doc *pdf, const char *utf8, int len,
     }
 
     if (code > 255) {
-        /* We support *some* minimal UTF-8 characters */
-        // See Appendix D of
-        // https://opensource.adobe.com/dc-acrobat-sdk-docs/pdfstandards/pdfreference1.7old.pdf
-        // These are all in WinAnsiEncoding
-        switch (code) {
-        case 0x152: // Latin Capital Ligature OE
-            *res = 0214;
-            break;
-        case 0x153: // Latin Small Ligature oe
-            *res = 0234;
-            break;
-        case 0x160: // Latin Capital Letter S with caron
-            *res = 0212;
-            break;
-        case 0x161: // Latin Small Letter S with caron
-            *res = 0232;
-            break;
-        case 0x178: // Latin Capital Letter y with diaeresis
-            *res = 0237;
-            break;
-        case 0x17d: // Latin Capital Letter Z with caron
-            *res = 0216;
-            break;
-        case 0x17e: // Latin Small Letter Z with caron
-            *res = 0236;
-            break;
-        case 0x192: // Latin Small Letter F with hook
-            *res = 0203;
-            break;
-        case 0x2c6: // Modifier Letter Circumflex Accent
-            *res = 0210;
-            break;
-        case 0x2dc: // Small Tilde
-            *res = 0230;
-            break;
-        case 0x2013: // Endash
-            *res = 0226;
-            break;
-        case 0x2014: // Emdash
-            *res = 0227;
-            break;
-        case 0x2018: // Left Single Quote
-            *res = 0221;
-            break;
-        case 0x2019: // Right Single Quote
-            *res = 0222;
-            break;
-        case 0x201a: // Single low-9 Quotation Mark
-            *res = 0202;
-            break;
-        case 0x201c: // Left Double Quote
-            *res = 0223;
-            break;
-        case 0x201d: // Right Double Quote
-            *res = 0224;
-            break;
-        case 0x201e: // Double low-9 Quotation Mark
-            *res = 0204;
-            break;
-        case 0x2020: // Dagger
-            *res = 0206;
-            break;
-        case 0x2021: // Double Dagger
-            *res = 0207;
-            break;
-        case 0x2022: // Bullet
-            *res = 0225;
-            break;
-        case 0x2026: // Horizontal Ellipsis
-            *res = 0205;
-            break;
-        case 0x2030: // Per Mille Sign
-            *res = 0211;
-            break;
-        case 0x2039: // Single Left-pointing Angle Quotation Mark
-            *res = 0213;
-            break;
-        case 0x203a: // Single Right-pointing Angle Quotation Mark
-            *res = 0233;
-            break;
-        case 0x20ac: // Euro
-            *res = 0200;
-            break;
-        case 0x2122: // Trade Mark Sign
-            *res = 0231;
-            break;
-        default:
-            return pdf_set_err(pdf, -EINVAL,
-                               "Unsupported UTF-8 character: 0x%x 0o%o %s",
-                               code, code, utf8);
+        for (size_t i = 0; i < ARRAY_SIZE(win_ansi_encoding); i++) {
+            if (win_ansi_encoding[i].codepoint == code) {
+                *res = win_ansi_encoding[i].encoding;
+                return code_len;
+            }
         }
-    } else {
-        *res = code;
+        return pdf_set_err(pdf, -EINVAL,
+                           "Unsupported UTF-8 character: 0x%x 0o%o %s", code,
+                           code, utf8);
     }
+    *res = code;
     return code_len;
 }
 
@@ -1530,35 +2794,65 @@ static int pdf_add_text_spacing(struct pdf_doc *pdf, struct pdf_object *page,
     dstr_printf(&str, "%f %f %f rg ", PDF_RGB_R(colour), PDF_RGB_G(colour),
                 PDF_RGB_B(colour));
     dstr_printf(&str, "%f Tc ", spacing);
-    dstr_append(&str, "(");
 
-    /* Escape magic characters properly */
-    for (size_t i = 0; i < len;) {
-        int code_len;
-        uint8_t pdf_char;
-        code_len = utf8_to_pdfencoding(pdf, &text[i], len - i, &pdf_char);
-        if (code_len < 0) {
-            dstr_free(&str);
-            return code_len;
+    if (pdf->current_font->font.is_ttf) {
+        /* Type0/Identity-H: encode text as a hex string of 2-byte glyph IDs.
+         * Each UTF-8 codepoint is mapped to its glyph ID via the stored cmap
+         * subtable.  Control characters (< U+0020) are skipped. */
+        dstr_append(&str, "<");
+        for (size_t i = 0; i < len;) {
+            uint32_t codepoint;
+            int code_len =
+                utf8_to_utf32(&text[i], (int)(len - i), &codepoint);
+            if (code_len < 0) {
+                dstr_free(&str);
+                return pdf_set_err(pdf, -EINVAL,
+                                   "Invalid UTF-8 encoding in text at "
+                                   "position %zu",
+                                   i);
+            }
+            i += code_len;
+            if (codepoint < 0x20u)
+                continue; // skip control characters
+            uint16_t glyph_id = ttf_cmap_subtable_lookup(
+                pdf->current_font->font.cmap_data,
+                pdf->current_font->font.cmap_data_len, codepoint);
+            char hex[5];
+            snprintf(hex, sizeof(hex), "%04X", (unsigned)glyph_id);
+            dstr_append(&str, hex);
         }
+        dstr_append(&str, "> Tj ");
+    } else {
+        dstr_append(&str, "(");
+        /* Escape magic characters properly */
+        for (size_t i = 0; i < len;) {
+            int code_len;
+            uint8_t pdf_char;
+            code_len = utf8_to_pdfencoding(pdf, &text[i], len - i, &pdf_char);
+            if (code_len < 0) {
+                dstr_free(&str);
+                return code_len;
+            }
 
-        if (strchr("()\\", pdf_char)) {
-            char buf[3];
-            /* Escape some characters */
-            buf[0] = '\\';
-            buf[1] = pdf_char;
-            buf[2] = '\0';
-            dstr_append(&str, buf);
-        } else if (strrchr("\n\r\t\b\f", pdf_char)) {
-            /* Skip over these characters */
-            ;
-        } else {
-            dstr_append_data(&str, &pdf_char, 1);
+            if (strchr("()\\", pdf_char)) {
+                char buf[3];
+                /* Escape some characters */
+                buf[0] = '\\';
+                buf[1] = pdf_char;
+                buf[2] = '\0';
+                dstr_append(&str, buf);
+            } else if (strrchr("\n\r\t\b\f", pdf_char)) {
+                /* Skip over these characters */
+                ;
+            } else {
+                dstr_append_data(&str, &pdf_char, 1);
+            }
+
+            i += code_len;
         }
-
-        i += code_len;
+        dstr_append(&str, ") Tj ");
     }
-    dstr_append(&str, ") Tj ");
+
     dstr_append(&str, "ET");
 
     ret = pdf_add_stream(pdf, page, dstr_data(&str));
@@ -1580,6 +2874,138 @@ int pdf_add_text_rotate(struct pdf_doc *pdf, struct pdf_object *page,
 {
     return pdf_add_text_spacing(pdf, page, text, size, xoff, yoff, colour, 0,
                                 angle);
+}
+
+/*
+ * Minimal bbcode renderer: [b], [i], [color=#rrggbb] (or [colour=...]) and
+ * [url]/[url=target] tags, nested via a fixed-depth stack. Unrecognised or
+ * mismatched tags are rendered as literal text.
+ */
+struct bbcode_state {
+    char tag;        /* Tag character that opened this level */
+    int style;       /* Bit 0: bold, bit 1: italic */
+    uint32_t colour; /* Current text colour */
+    const char *url; /* Link target (not nul-terminated), "" => use text */
+    int url_len;
+};
+
+/* Draw the pending text run in the given state & advance *xoff past it */
+static int pdf_bbcode_flush(struct pdf_doc *pdf, struct pdf_object *page,
+                            struct dstr *run, float size, float *xoff,
+                            float yoff, const struct bbcode_state *state)
+{
+    static const char *const styles[3][4] = {
+        {"Helvetica", "Helvetica-Bold", "Helvetica-Oblique",
+         "Helvetica-BoldOblique"},
+        {"Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic"},
+        {"Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique"},
+    };
+    const char *name = pdf->current_font->font.name;
+    float width = 0;
+    int e;
+
+    if (!dstr_len(run))
+        return 0;
+    /* Restyle the built-in font families; TTF fonts have no variants */
+    if (!pdf->current_font->font.is_ttf) {
+        int family = strncasecmp(name, "Times", 5) == 0     ? 1
+                     : strncasecmp(name, "Courier", 7) == 0 ? 2
+                                                            : 0;
+        if ((e = pdf_set_font(pdf, styles[family][state->style])) < 0)
+            return e;
+    }
+    if ((e = pdf_add_text(pdf, page, dstr_data(run), size, *xoff, yoff,
+                          state->colour)) < 0 ||
+        (e = pdf_get_font_text_width(pdf, NULL, dstr_data(run), size,
+                                     &width)) < 0)
+        return e;
+    if (state->url &&
+        (e = pdf_add_uri_link(pdf, page, *xoff, yoff, width, size,
+                              state->url_len ? state->url : dstr_data(run),
+                              state->url_len ? (size_t)state->url_len
+                                             : dstr_len(run))) < 0)
+        return e;
+    *xoff += width;
+    run->used_len = 0;
+    dstr_data(run)[0] = '\0';
+
+    return 0;
+}
+
+int pdf_add_bbcode(struct pdf_doc *pdf, struct pdf_object *page,
+                   const char *text, float size, float xoff, float yoff,
+                   uint32_t colour)
+{
+    struct bbcode_state stack[16] = {{0, 0, colour, NULL, 0}};
+    int depth = 0;
+    struct dstr run = INIT_DSTR;
+    const char *save_font = pdf->current_font->font.name;
+    int e = 0;
+
+    while (e >= 0 && *text) {
+        struct bbcode_state next = stack[depth];
+        const char *tag = text + 1, *end = NULL, *value = NULL;
+        bool close = false;
+        char kind = 0;
+
+        if (*text == '[' && (end = strchr(tag, ']')) != NULL) {
+            size_t len;
+
+            if ((close = *tag == '/'))
+                tag++;
+            value = (const char *)memchr(tag, '=', end - tag);
+            len = (value ? value : end) - tag;
+            if (value)
+                value++;
+
+            if (len == 1 && strncasecmp(tag, "b", 1) == 0)
+                kind = 'b', next.style |= 1;
+            else if (len == 1 && strncasecmp(tag, "i", 1) == 0)
+                kind = 'i', next.style |= 2;
+            else if ((len == 5 && strncasecmp(tag, "color", 5) == 0) ||
+                     (len == 6 && strncasecmp(tag, "colour", 6) == 0)) {
+                char *ep = NULL;
+                kind = 'c';
+                if (!close) {
+                    if (value && *value == '#' && end - value == 7)
+                        next.colour = (uint32_t)strtoul(value + 1, &ep, 16);
+                    if (ep != end)
+                        kind = 0; /* Malformed colour value */
+                }
+            } else if (len == 3 && strncasecmp(tag, "url", 3) == 0) {
+                kind = 'u';
+                next.url = value ? value : "";
+                next.url_len = value ? (int)(end - value) : 0;
+            }
+            /* Values are only valid on open colour/url tags; a close must
+             * match the innermost open tag; an open must fit on the stack */
+            if (value && (kind == 'b' || kind == 'i' || close))
+                kind = 0;
+            if (close ? depth < 1 || stack[depth].tag != kind
+                      : depth + 1 >= (int)(sizeof(stack) / sizeof(stack[0])))
+                kind = 0;
+        }
+        if (!kind) { /* Not a valid tag here; render it literally */
+            dstr_append_data(&run, text++, 1);
+            continue;
+        }
+        e = pdf_bbcode_flush(pdf, page, &run, size, &xoff, yoff,
+                             &stack[depth]);
+        next.tag = kind;
+        if (close)
+            depth--;
+        else
+            stack[++depth] = next;
+        text = end + 1;
+    }
+    if (e >= 0)
+        e = pdf_bbcode_flush(pdf, page, &run, size, &xoff, yoff,
+                             &stack[depth]);
+    dstr_free(&run);
+    if (!pdf->current_font->font.is_ttf)
+        pdf_set_font(pdf, save_font);
+
+    return e < 0 ? e : 0;
 }
 
 /* How wide is each character, in points, at size 14 */
@@ -1626,51 +3052,6 @@ static const uint16_t helvetica_bold_widths[256] = {
     560,  560, 560,  560, 560, 560, 896, 560,  560, 560, 560, 560,  280, 280,
     280,  280, 615,  615, 615, 615, 615, 615,  615, 588, 615, 615,  615, 615,
     615,  560, 615,  560,
-};
-
-static const uint16_t helvetica_bold_oblique_widths[256] = {
-    280,  280, 280,  280, 280, 280, 280, 280,  280, 280, 280, 280,  280, 280,
-    280,  280, 280,  280, 280, 280, 280, 280,  280, 280, 280, 280,  280, 280,
-    280,  280, 280,  280, 280, 335, 477, 560,  560, 896, 727, 239,  335, 335,
-    392,  588, 280,  335, 280, 280, 560, 560,  560, 560, 560, 560,  560, 560,
-    560,  560, 335,  335, 588, 588, 588, 615,  982, 727, 727, 727,  727, 672,
-    615,  784, 727,  280, 560, 727, 615, 839,  727, 784, 672, 784,  727, 672,
-    615,  727, 672,  951, 672, 672, 615, 335,  280, 335, 588, 560,  335, 560,
-    615,  560, 615,  560, 335, 615, 615, 280,  280, 560, 280, 896,  615, 615,
-    615,  615, 392,  560, 335, 615, 560, 784,  560, 560, 504, 392,  282, 392,
-    588,  352, 560,  352, 280, 560, 504, 1008, 560, 560, 335, 1008, 672, 335,
-    1008, 352, 615,  352, 352, 280, 280, 504,  504, 352, 560, 1008, 335, 1008,
-    560,  335, 951,  352, 504, 672, 280, 335,  560, 560, 560, 560,  282, 560,
-    335,  742, 372,  560, 588, 335, 742, 335,  403, 588, 335, 335,  335, 615,
-    560,  280, 335,  335, 367, 560, 840, 840,  840, 615, 727, 727,  727, 727,
-    727,  727, 1008, 727, 672, 672, 672, 672,  280, 280, 280, 280,  727, 727,
-    784,  784, 784,  784, 784, 588, 784, 727,  727, 727, 727, 672,  672, 615,
-    560,  560, 560,  560, 560, 560, 896, 560,  560, 560, 560, 560,  280, 280,
-    280,  280, 615,  615, 615, 615, 615, 615,  615, 588, 615, 615,  615, 615,
-    615,  560, 615,  560,
-};
-
-static const uint16_t helvetica_oblique_widths[256] = {
-    280, 280, 280, 280,  280, 280, 280, 280,  280,  280, 280,  280, 280,
-    280, 280, 280, 280,  280, 280, 280, 280,  280,  280, 280,  280, 280,
-    280, 280, 280, 280,  280, 280, 280, 280,  357,  560, 560,  896, 672,
-    192, 335, 335, 392,  588, 280, 335, 280,  280,  560, 560,  560, 560,
-    560, 560, 560, 560,  560, 560, 280, 280,  588,  588, 588,  560, 1023,
-    672, 672, 727, 727,  672, 615, 784, 727,  280,  504, 672,  560, 839,
-    727, 784, 672, 784,  727, 672, 615, 727,  672,  951, 672,  672, 615,
-    280, 280, 280, 472,  560, 335, 560, 560,  504,  560, 560,  280, 560,
-    560, 223, 223, 504,  223, 839, 560, 560,  560,  560, 335,  504, 280,
-    560, 504, 727, 504,  504, 504, 336, 262,  336,  588, 352,  560, 352,
-    223, 560, 335, 1008, 560, 560, 335, 1008, 672,  335, 1008, 352, 615,
-    352, 352, 223, 223,  335, 335, 352, 560,  1008, 335, 1008, 504, 335,
-    951, 352, 504, 672,  280, 335, 560, 560,  560,  560, 262,  560, 335,
-    742, 372, 560, 588,  335, 742, 335, 403,  588,  335, 335,  335, 560,
-    541, 280, 335, 335,  367, 560, 840, 840,  840,  615, 672,  672, 672,
-    672, 672, 672, 1008, 727, 672, 672, 672,  672,  280, 280,  280, 280,
-    727, 727, 784, 784,  784, 784, 784, 588,  784,  727, 727,  727, 727,
-    672, 672, 615, 560,  560, 560, 560, 560,  560,  896, 504,  560, 560,
-    560, 560, 280, 280,  280, 280, 560, 560,  560,  560, 560,  560, 560,
-    588, 615, 560, 560,  560, 560, 504, 560,  504,
 };
 
 static const uint16_t symbol_widths[256] = {
@@ -1857,16 +3238,63 @@ static int pdf_text_point_width(struct pdf_doc *pdf, const char *text,
     return 0;
 }
 
+// Compute text point width for a TTF font using direct Unicode → glyph
+// width lookup (bypasses the WinAnsi encoding used by standard fonts).
+static int pdf_ttf_text_point_width(struct pdf_doc *pdf,
+                                    const struct pdf_object *font_obj,
+                                    const char *text, ptrdiff_t text_len,
+                                    float size, float *point_width)
+{
+    float total = 0.0f;
+    if (text_len < 0)
+        text_len = (ptrdiff_t)strlen(text);
+    *point_width = 0.0f;
+
+    for (int byte_pos = 0; byte_pos < (int)text_len;) {
+        uint32_t codepoint;
+        int code_len = utf8_to_utf32(&text[byte_pos],
+                                     (int)(text_len - byte_pos), &codepoint);
+        if (code_len < 0)
+            return pdf_set_err(
+                pdf, -EINVAL, "Invalid UTF-8 encoding in text at position %d",
+                byte_pos);
+        byte_pos += code_len;
+        if (codepoint < 0x20u)
+            continue; // skip control characters
+        uint16_t glyph_id =
+            ttf_cmap_subtable_lookup(font_obj->font.cmap_data,
+                                     font_obj->font.cmap_data_len, codepoint);
+        uint16_t advance = ttf_hmtx_advance(
+            font_obj->font.hmtx_data, font_obj->font.hmtx_data_len, glyph_id,
+            font_obj->font.num_h_metrics);
+        total += (float)advance;
+    }
+    *point_width = total * size / (float)font_obj->font.units_per_em;
+    return 0;
+}
+
+// Dispatch text width calculation based on whether the current font is a TTF.
+// For standard fonts, `widths` must be a pointer to a 256-entry advance-width
+// table; for TTF fonts it is ignored (glyph widths are looked up via cmap).
+static int pdf_text_width_for_font(struct pdf_doc *pdf, bool is_ttf,
+                                   const uint16_t *widths, const char *text,
+                                   ptrdiff_t len, float size, float *out)
+{
+    if (is_ttf)
+        return pdf_ttf_text_point_width(pdf, pdf->current_font, text, len,
+                                        size, out);
+    return pdf_text_point_width(pdf, text, len, size, widths, out);
+}
+
 static const uint16_t *find_font_widths(const char *font_name)
 {
-    if (strcasecmp(font_name, "Helvetica") == 0)
+    /* The oblique variants share the metrics of their upright versions */
+    if (strcasecmp(font_name, "Helvetica") == 0 ||
+        strcasecmp(font_name, "Helvetica-Oblique") == 0)
         return helvetica_widths;
-    if (strcasecmp(font_name, "Helvetica-Bold") == 0)
+    if (strcasecmp(font_name, "Helvetica-Bold") == 0 ||
+        strcasecmp(font_name, "Helvetica-BoldOblique") == 0)
         return helvetica_bold_widths;
-    if (strcasecmp(font_name, "Helvetica-BoldOblique") == 0)
-        return helvetica_bold_oblique_widths;
-    if (strcasecmp(font_name, "Helvetica-Oblique") == 0)
-        return helvetica_oblique_widths;
     if (strcasecmp(font_name, "Courier") == 0 ||
         strcasecmp(font_name, "Courier-Bold") == 0 ||
         strcasecmp(font_name, "Courier-BoldOblique") == 0 ||
@@ -1893,8 +3321,17 @@ int pdf_get_font_text_width(struct pdf_doc *pdf, const char *font_name,
 {
     if (!font_name)
         font_name = pdf->current_font->font.name;
-    const uint16_t *widths = find_font_widths(font_name);
 
+    // Check for a loaded TTF font with this name
+    for (const struct pdf_object *obj = pdf_find_first_object(pdf, OBJ_font);
+         obj; obj = obj->next) {
+        if (obj->font.is_ttf && strcmp(obj->font.name, font_name) == 0) {
+            return pdf_ttf_text_point_width(pdf, obj, text, -1, size,
+                                            text_width);
+        }
+    }
+
+    const uint16_t *widths = find_font_widths(font_name);
     if (!widths)
         return pdf_set_err(pdf, -EINVAL,
                            "Unable to determine width for font '%s'",
@@ -1906,9 +3343,18 @@ static const char *find_word_break(const char *string)
 {
     if (!string)
         return NULL;
+
     /* Skip over the actual word */
-    while (*string && !isspace(*string))
-        string++;
+    while (*string) {
+        uint32_t codepoint;
+        int code_len = utf8_to_utf32(string, 4, &codepoint);
+        if (code_len <= 0) {
+            code_len = 1;
+        } else if (codepoint < 256 && isspace((unsigned char)codepoint)) {
+            break;
+        }
+        string += code_len;
+    }
 
     return string;
 }
@@ -1925,35 +3371,37 @@ int pdf_add_text_wrap(struct pdf_doc *pdf, struct pdf_object *page,
     const char *last_best = text;
     const char *end = text;
     char line[512];
-    const uint16_t *widths;
+    const uint16_t *widths = NULL;
+    bool ttf_font = pdf->current_font->font.is_ttf;
     float orig_yoff = yoff;
 
-    widths = find_font_widths(pdf->current_font->font.name);
-    if (!widths)
-        return pdf_set_err(pdf, -EINVAL,
-                           "Unable to determine width for font '%s'",
-                           pdf->current_font->font.name);
+    if (!ttf_font) {
+        widths = find_font_widths(pdf->current_font->font.name);
+        if (!widths)
+            return pdf_set_err(pdf, -EINVAL,
+                               "Unable to determine width for font '%s'",
+                               pdf->current_font->font.name);
+    }
 
     while (start && *start) {
         const char *new_end = find_word_break(end + 1);
         float line_width;
         int output = 0;
-        float xoff_align = xoff;
         int e;
 
         end = new_end;
 
-        e = pdf_text_point_width(pdf, start, end - start, size, widths,
-                                 &line_width);
+        e = pdf_text_width_for_font(pdf, ttf_font, widths, start, end - start,
+                                    size, &line_width);
         if (e < 0)
             return e;
 
         if (line_width >= wrap_width) {
             if (last_best == start) {
                 /* There is a single word that is too long for the line */
-                ptrdiff_t i;
+                ptrdiff_t i, best = 0;
                 /* Find the best character to chop it at */
-                for (i = end - start - 1; i > 0; i--) {
+                for (i = 1; i < end - start; i++) {
                     float this_width;
                     // Don't look at places that are in the middle of a utf-8
                     // sequence
@@ -1961,18 +3409,19 @@ int pdf_add_text_wrap(struct pdf_doc *pdf, struct pdf_object *page,
                         ((start[i - 1] & 0xc0) == 0x80 &&
                          (start[i] & 0xc0) == 0x80))
                         continue;
-                    e = pdf_text_point_width(pdf, start, i, size, widths,
-                                             &this_width);
+                    e = pdf_text_width_for_font(pdf, ttf_font, widths, start,
+                                                i, size, &this_width);
                     if (e < 0)
                         return e;
-                    if (this_width < wrap_width)
+                    if (this_width >= wrap_width)
                         break;
+                    best = i;
                 }
-                if (i == 0)
+                if (best == 0)
                     return pdf_set_err(pdf, -EINVAL,
                                        "Unable to find suitable line break");
 
-                end = start + i;
+                end = start + best;
             } else
                 end = last_best;
             output = 1;
@@ -1986,13 +3435,15 @@ int pdf_add_text_wrap(struct pdf_doc *pdf, struct pdf_object *page,
         if (output) {
             int len = end - start;
             float char_spacing = 0;
+            float xoff_align = xoff;
+
             if (len >= (int)sizeof(line))
                 len = (int)sizeof(line) - 1;
             strncpy(line, start, len);
             line[len] = '\0';
 
-            e = pdf_text_point_width(pdf, start, len, size, widths,
-                                     &line_width);
+            e = pdf_text_width_for_font(pdf, ttf_font, widths, start, len,
+                                        size, &line_width);
             if (e < 0)
                 return e;
 
@@ -2004,12 +3455,12 @@ int pdf_add_text_wrap(struct pdf_doc *pdf, struct pdf_object *page,
                 xoff_align += (wrap_width - line_width) / 2;
                 break;
             case PDF_ALIGN_JUSTIFY:
-                if ((len - 1) > 0 && *end != '\r' && *end != '\n' &&
+                if ((len - 2) > 0 && *end != '\r' && *end != '\n' &&
                     *end != '\0')
                     char_spacing = (wrap_width - line_width) / (len - 2);
                 break;
             case PDF_ALIGN_JUSTIFY_ALL:
-                if ((len - 1) > 0)
+                if ((len - 2) > 0)
                     char_spacing = (wrap_width - line_width) / (len - 2);
                 break;
             }
@@ -2033,23 +3484,55 @@ int pdf_add_text_wrap(struct pdf_doc *pdf, struct pdf_object *page,
     return 0;
 }
 
-int pdf_add_line(struct pdf_doc *pdf, struct pdf_object *page, float x1,
-                 float y1, float x2, float y2, float width, uint32_t colour)
+int pdf_add_line_pattern(struct pdf_doc *pdf, struct pdf_object *page,
+                         float x1, float y1, float x2, float y2, float width,
+                         uint32_t colour, const float pattern[],
+                         int pattern_len, float phase)
 {
     int ret;
     struct dstr str = INIT_DSTR;
+    int nonzero = 0;
 
+    if (pattern_len < 0 || (pattern_len > 0 && !pattern))
+        return pdf_set_err(pdf, -EINVAL, "Invalid line pattern");
+    for (int i = 0; i < pattern_len; i++) {
+        if (pattern[i] < 0.0f)
+            return pdf_set_err(pdf, -EINVAL,
+                               "Line pattern lengths must be >= 0");
+        if (pattern[i] > 0.0f)
+            nonzero = 1;
+    }
+    if (pattern_len > 0 && !nonzero)
+        return pdf_set_err(pdf, -EINVAL,
+                           "Line pattern must have a non-zero length");
+
+    if (pattern_len > 0) {
+        dstr_append(&str, "[");
+        for (int i = 0; i < pattern_len; i++)
+            dstr_printf(&str, "%s%f", i ? " " : "", pattern[i]);
+        dstr_printf(&str, "] %f d\r\n", phase);
+    }
     dstr_printf(&str, "%f w\r\n", width);
     dstr_printf(&str, "%f %f m\r\n", x1, y1);
     dstr_printf(&str, "/DeviceRGB CS\r\n");
     dstr_printf(&str, "%f %f %f RG\r\n", PDF_RGB_R(colour), PDF_RGB_G(colour),
                 PDF_RGB_B(colour));
     dstr_printf(&str, "%f %f l S\r\n", x2, y2);
+    /* Restore the solid pattern */
+    if (pattern_len > 0)
+        dstr_append(&str, "[] 0 d\r\n");
 
     ret = pdf_add_stream(pdf, page, dstr_data(&str));
     dstr_free(&str);
 
     return ret;
+}
+
+int pdf_add_line(struct pdf_doc *pdf, struct pdf_object *page, float x1,
+                 float y1, float x2, float y2, float width, uint32_t colour)
+{
+    return pdf_add_line_pattern(pdf, page, x1, y1, x2, y2, width, colour,
+                                NULL, 0, 0.0f);
 }
 
 int pdf_add_cubic_bezier(struct pdf_doc *pdf, struct pdf_object *page,
@@ -2131,8 +3614,8 @@ int pdf_add_custom_path(struct pdf_doc *pdf, struct pdf_object *page,
             dstr_printf(&str, "h\r\n");
             break;
         default:
-            return pdf_set_err(pdf, -errno, "Invalid operation");
-            break;
+            dstr_free(&str);
+            return pdf_set_err(pdf, -EINVAL, "Invalid operation");
         }
     }
 
@@ -2246,20 +3729,28 @@ int pdf_add_filled_rectangle(struct pdf_doc *pdf, struct pdf_object *page,
     return ret;
 }
 
-int pdf_add_polygon(struct pdf_doc *pdf, struct pdf_object *page, float x[],
-                    float y[], int count, float border_width, uint32_t colour)
+static int pdf_add_polygon_internal(struct pdf_doc *pdf,
+                                    struct pdf_object *page, float x[],
+                                    float y[], int count, float border_width,
+                                    uint32_t colour, bool fill)
 {
     int ret;
     struct dstr str = INIT_DSTR;
 
+    if (count < 1 || !x || !y)
+        return pdf_set_err(pdf, -EINVAL, "Invalid polygon point data");
+
     dstr_printf(&str, "%f %f %f RG ", PDF_RGB_R(colour), PDF_RGB_G(colour),
                 PDF_RGB_B(colour));
+    if (fill)
+        dstr_printf(&str, "%f %f %f rg ", PDF_RGB_R(colour),
+                    PDF_RGB_G(colour), PDF_RGB_B(colour));
     dstr_printf(&str, "%f w ", border_width);
     dstr_printf(&str, "%f %f m ", x[0], y[0]);
     for (int i = 1; i < count; i++) {
         dstr_printf(&str, "%f %f l ", x[i], y[i]);
     }
-    dstr_printf(&str, "h S ");
+    dstr_append(&str, fill ? "h f " : "h S ");
 
     ret = pdf_add_stream(pdf, page, dstr_data(&str));
     dstr_free(&str);
@@ -2267,28 +3758,19 @@ int pdf_add_polygon(struct pdf_doc *pdf, struct pdf_object *page, float x[],
     return ret;
 }
 
+int pdf_add_polygon(struct pdf_doc *pdf, struct pdf_object *page, float x[],
+                    float y[], int count, float border_width, uint32_t colour)
+{
+    return pdf_add_polygon_internal(pdf, page, x, y, count, border_width,
+                                    colour, false);
+}
+
 int pdf_add_filled_polygon(struct pdf_doc *pdf, struct pdf_object *page,
                            float x[], float y[], int count,
                            float border_width, uint32_t colour)
 {
-    int ret;
-    struct dstr str = INIT_DSTR;
-
-    dstr_printf(&str, "%f %f %f RG ", PDF_RGB_R(colour), PDF_RGB_G(colour),
-                PDF_RGB_B(colour));
-    dstr_printf(&str, "%f %f %f rg ", PDF_RGB_R(colour), PDF_RGB_G(colour),
-                PDF_RGB_B(colour));
-    dstr_printf(&str, "%f w ", border_width);
-    dstr_printf(&str, "%f %f m ", x[0], y[0]);
-    for (int i = 1; i < count; i++) {
-        dstr_printf(&str, "%f %f l ", x[i], y[i]);
-    }
-    dstr_printf(&str, "h f ");
-
-    ret = pdf_add_stream(pdf, page, dstr_data(&str));
-    dstr_free(&str);
-
-    return ret;
+    return pdf_add_polygon_internal(pdf, page, x, y, count, border_width,
+                                    colour, true);
 }
 
 static const struct {
@@ -2432,6 +3914,7 @@ static int pdf_barcode_39_ch(struct pdf_doc *pdf, struct pdf_object *page,
 {
     float nw = char_width / 12.0f;
     float ww = char_width / 4.0f;
+    float gap = nw < 2 ? nw / 2 : 1; /* Space left after each bar */
     int code = 0;
 
     code = find_39_encoding(ch);
@@ -2442,13 +3925,13 @@ static int pdf_barcode_39_ch(struct pdf_doc *pdf, struct pdf_object *page,
     for (int i = 5; i >= 0; i--) {
         int pattern = (code >> i * 4) & 0xf;
         if (pattern == 0) { // wide
-            if (pdf_add_filled_rectangle(pdf, page, x, y, ww - 1, height, 0,
+            if (pdf_add_filled_rectangle(pdf, page, x, y, ww - gap, height, 0,
                                          colour, PDF_TRANSPARENT) < 0)
                 return pdf->errval;
             x += ww;
         }
         if (pattern == 1) { // narrow
-            if (pdf_add_filled_rectangle(pdf, page, x, y, nw - 1, height, 0,
+            if (pdf_add_filled_rectangle(pdf, page, x, y, nw - gap, height, 0,
                                          colour, PDF_TRANSPARENT) < 0)
                 return pdf->errval;
             x += nw;
@@ -2710,7 +4193,7 @@ static int pdf_add_barcode_ean13(struct pdf_doc *pdf, struct pdf_object *page,
     float bar_y = y + new_height - bar_height;
 
     int e;
-    const char *save_font = pdf->current_font->font.name;
+    struct pdf_object *save_font = pdf->current_font;
     e = pdf_set_font(pdf, "Courier"); /* Built-in monospace font */
     if (e < 0)
         return e;
@@ -2719,83 +4202,64 @@ static int pdf_add_barcode_ean13(struct pdf_doc *pdf, struct pdf_object *page,
     text[1] = 0;
     text[0] = lead + '0';
     e = pdf_add_text(pdf, page, text, font, x, y, colour);
-    if (e < 0) {
-        pdf_set_font(pdf, save_font);
-        return e;
-    }
+    if (e < 0)
+        goto out;
 
     x += eanupc_dimensions[0].quiet_left * x_width;
     e = pdf_barcode_eanupc_aux(pdf, page, x, bar_y - bar_ext, x_width,
                                bar_height + bar_ext, colour, GUARD_NORMAL,
                                &x);
-    if (e < 0) {
-        pdf_set_font(pdf, save_font);
-        return e;
-    }
+    if (e < 0)
+        goto out;
 
     for (int i = 0; i != 6; i++) {
         text[0] = *string;
         e = pdf_add_text_wrap(pdf, page, text, font, x, y, 0, colour,
                               7 * x_width, PDF_ALIGN_CENTER, NULL);
-        if (e < 0) {
-            pdf_set_font(pdf, save_font);
-            return e;
-        }
+        if (e < 0)
+            goto out;
 
         int set = (set_ean13_encoding[lead] & 1 << i) ? 1 : 0;
         e = pdf_barcode_eanupc_ch(pdf, page, x, bar_y, x_width, bar_height,
                                   colour, *string, set, &x);
-        if (e < 0) {
-            pdf_set_font(pdf, save_font);
-            return e;
-        }
+        if (e < 0)
+            goto out;
         string++;
     }
 
     e = pdf_barcode_eanupc_aux(pdf, page, x, bar_y - bar_ext, x_width,
                                bar_height + bar_ext, colour, GUARD_CENTRE,
                                &x);
-    if (e < 0) {
-        pdf_set_font(pdf, save_font);
-        return e;
-    }
+    if (e < 0)
+        goto out;
 
     for (int i = 0; i != 6; i++) {
         text[0] = *string;
         e = pdf_add_text_wrap(pdf, page, text, font, x, y, 0, colour,
                               7 * x_width, PDF_ALIGN_CENTER, NULL);
-        if (e < 0) {
-            pdf_set_font(pdf, save_font);
-            return e;
-        }
+        if (e < 0)
+            goto out;
 
         e = pdf_barcode_eanupc_ch(pdf, page, x, bar_y, x_width, bar_height,
                                   colour, *string, 2, &x);
-        if (e < 0) {
-            pdf_set_font(pdf, save_font);
-            return e;
-        }
+        if (e < 0)
+            goto out;
         string++;
     }
 
     e = pdf_barcode_eanupc_aux(pdf, page, x, bar_y - bar_ext, x_width,
                                bar_height + bar_ext, colour, GUARD_NORMAL,
                                &x);
-    if (e < 0) {
-        pdf_set_font(pdf, save_font);
-        return e;
-    }
+    if (e < 0)
+        goto out;
 
     text[0] = '>';
     x += eanupc_dimensions[0].quiet_right * x_width -
          604.0f * font / (14.0f * 72.0f);
     e = pdf_add_text(pdf, page, text, font, x, y, colour);
-    if (e < 0) {
-        pdf_set_font(pdf, save_font);
-        return e;
-    }
-    pdf_set_font(pdf, save_font);
-    return 0;
+out:
+    pdf->current_font = save_font;
+    return e < 0 ? e : 0;
 }
 
 static int pdf_add_barcode_upca(struct pdf_doc *pdf, struct pdf_object *page,
@@ -2823,7 +4287,7 @@ static int pdf_add_barcode_upca(struct pdf_doc *pdf, struct pdf_object *page,
     float bar_y = y + new_height - bar_height;
 
     int e;
-    const char *save_font = pdf->current_font->font.name;
+    struct pdf_object *save_font = pdf->current_font;
     e = pdf_set_font(pdf, "Courier");
     if (e < 0)
         return e;
@@ -2832,89 +4296,70 @@ static int pdf_add_barcode_upca(struct pdf_doc *pdf, struct pdf_object *page,
     text[1] = 0;
     text[0] = *string;
     e = pdf_add_text(pdf, page, text, font * 4.0f / 7.0f, x, y, colour);
-    if (e < 0) {
-        pdf_set_font(pdf, save_font);
-        return e;
-    }
+    if (e < 0)
+        goto out;
 
     x += eanupc_dimensions[1].quiet_left * x_width;
     e = pdf_barcode_eanupc_aux(pdf, page, x, bar_y - bar_ext, x_width,
                                bar_height + bar_ext, colour, GUARD_NORMAL,
                                &x);
-    if (e < 0) {
-        pdf_set_font(pdf, save_font);
-        return e;
-    }
+    if (e < 0)
+        goto out;
 
     for (int i = 0; i != 6; i++) {
         text[0] = *string;
         if (i) {
             e = pdf_add_text_wrap(pdf, page, text, font, x, y, 0, colour,
                                   7 * x_width, PDF_ALIGN_CENTER, NULL);
-            if (e < 0) {
-                pdf_set_font(pdf, save_font);
-                return e;
-            }
+            if (e < 0)
+                goto out;
         }
 
         e = pdf_barcode_eanupc_ch(pdf, page, x, bar_y - (i ? 0 : bar_ext),
                                   x_width, bar_height + (i ? 0 : bar_ext),
                                   colour, *string, 0, &x);
-        if (e < 0) {
-            pdf_set_font(pdf, save_font);
-            return e;
-        }
+        if (e < 0)
+            goto out;
         string++;
     }
 
     e = pdf_barcode_eanupc_aux(pdf, page, x, bar_y - bar_ext, x_width,
                                bar_height + bar_ext, colour, GUARD_CENTRE,
                                &x);
-    if (e < 0) {
-        pdf_set_font(pdf, save_font);
-        return e;
-    }
+    if (e < 0)
+        goto out;
 
     for (int i = 0; i != 6; i++) {
         text[0] = *string;
         if (i != 5) {
             e = pdf_add_text_wrap(pdf, page, text, font, x, y, 0, colour,
                                   7 * x_width, PDF_ALIGN_CENTER, NULL);
-            if (e < 0) {
-                pdf_set_font(pdf, save_font);
-                return e;
-            }
+            if (e < 0)
+                goto out;
         }
 
         e = pdf_barcode_eanupc_ch(
             pdf, page, x, bar_y - (i != 5 ? 0 : bar_ext), x_width,
             bar_height + (i != 5 ? 0 : bar_ext), colour, *string, 2, &x);
-        if (e < 0) {
-            pdf_set_font(pdf, save_font);
-            return e;
-        }
+        if (e < 0)
+            goto out;
         string++;
     }
 
     e = pdf_barcode_eanupc_aux(pdf, page, x, bar_y - bar_ext, x_width,
                                bar_height + bar_ext, colour, GUARD_NORMAL,
                                &x);
-    if (e < 0) {
-        pdf_set_font(pdf, save_font);
-        return e;
-    }
+    if (e < 0)
+        goto out;
 
-    text[0] = *--string;
+    text[0] = *(string - 1);
 
     x += eanupc_dimensions[1].quiet_right * x_width -
          604.0f * font * 4.0f / 7.0f / (14.0f * 72.0f);
     e = pdf_add_text(pdf, page, text, font * 4.0f / 7.0f, x, y, colour);
-    if (e < 0) {
-        pdf_set_font(pdf, save_font);
-        return e;
-    }
-    pdf_set_font(pdf, save_font);
-    return 0;
+out:
+    pdf->current_font = save_font;
+    return e < 0 ? e : 0;
 }
 
 static int pdf_add_barcode_ean8(struct pdf_doc *pdf, struct pdf_object *page,
@@ -2942,7 +4387,7 @@ static int pdf_add_barcode_ean8(struct pdf_doc *pdf, struct pdf_object *page,
     float bar_y = y + new_height - bar_height;
 
     int e;
-    const char *save_font = pdf->current_font->font.name;
+    struct pdf_object *save_font = pdf->current_font;
     e = pdf_set_font(pdf, "Courier"); /* Built-in monospace font */
     if (e < 0)
         return e;
@@ -2951,82 +4396,63 @@ static int pdf_add_barcode_ean8(struct pdf_doc *pdf, struct pdf_object *page,
     text[1] = 0;
     text[0] = '<';
     e = pdf_add_text(pdf, page, text, font, x, y, colour);
-    if (e < 0) {
-        pdf_set_font(pdf, save_font);
-        return e;
-    }
+    if (e < 0)
+        goto out;
 
     x += eanupc_dimensions[2].quiet_left * x_width;
     e = pdf_barcode_eanupc_aux(pdf, page, x, bar_y - bar_ext, x_width,
                                bar_height + bar_ext, colour, GUARD_NORMAL,
                                &x);
-    if (e < 0) {
-        pdf_set_font(pdf, save_font);
-        return e;
-    }
+    if (e < 0)
+        goto out;
 
     for (int i = 0; i != 4; i++) {
         text[0] = *string;
         e = pdf_add_text_wrap(pdf, page, text, font, x, y, 0, colour,
                               7 * x_width, PDF_ALIGN_CENTER, NULL);
-        if (e < 0) {
-            pdf_set_font(pdf, save_font);
-            return e;
-        }
+        if (e < 0)
+            goto out;
 
         e = pdf_barcode_eanupc_ch(pdf, page, x, bar_y, x_width, bar_height,
                                   colour, *string, 0, &x);
-        if (e < 0) {
-            pdf_set_font(pdf, save_font);
-            return e;
-        }
+        if (e < 0)
+            goto out;
         string++;
     }
 
     e = pdf_barcode_eanupc_aux(pdf, page, x, bar_y - bar_ext, x_width,
                                bar_height + bar_ext, colour, GUARD_CENTRE,
                                &x);
-    if (e < 0) {
-        pdf_set_font(pdf, save_font);
-        return e;
-    }
+    if (e < 0)
+        goto out;
 
     for (int i = 0; i != 4; i++) {
         text[0] = *string;
         e = pdf_add_text_wrap(pdf, page, text, font, x, y, 0, colour,
                               7 * x_width, PDF_ALIGN_CENTER, NULL);
-        if (e < 0) {
-            pdf_set_font(pdf, save_font);
-            return e;
-        }
+        if (e < 0)
+            goto out;
 
         e = pdf_barcode_eanupc_ch(pdf, page, x, bar_y, x_width, bar_height,
                                   colour, *string, 2, &x);
-        if (e < 0) {
-            pdf_set_font(pdf, save_font);
-            return e;
-        }
+        if (e < 0)
+            goto out;
         string++;
     }
 
     e = pdf_barcode_eanupc_aux(pdf, page, x, bar_y - bar_ext, x_width,
                                bar_height + bar_ext, colour, GUARD_NORMAL,
                                &x);
-    if (e < 0) {
-        pdf_set_font(pdf, save_font);
-        return e;
-    }
+    if (e < 0)
+        goto out;
 
     text[0] = '>';
     x += eanupc_dimensions[0].quiet_right * x_width -
          604.0f * font / (14.0f * 72.0f);
     e = pdf_add_text(pdf, page, text, font, x, y, colour);
-    if (e < 0) {
-        pdf_set_font(pdf, save_font);
-        return e;
-    }
-    pdf_set_font(pdf, save_font);
-    return 0;
+out:
+    pdf->current_font = save_font;
+    return e < 0 ? e : 0;
 }
 
 static int pdf_add_barcode_upce(struct pdf_doc *pdf, struct pdf_object *page,
@@ -3064,7 +4490,7 @@ static int pdf_add_barcode_upce(struct pdf_doc *pdf, struct pdf_object *page,
     float bar_y = y + new_height - bar_height;
 
     int e;
-    const char *save_font = pdf->current_font->font.name;
+    struct pdf_object *save_font = pdf->current_font;
     e = pdf_set_font(pdf, "Courier");
     if (e < 0)
         return e;
@@ -3073,18 +4499,14 @@ static int pdf_add_barcode_upce(struct pdf_doc *pdf, struct pdf_object *page,
     text[1] = 0;
     text[0] = string[0];
     e = pdf_add_text(pdf, page, text, font * 4.0f / 7.0f, x, y, colour);
-    if (e < 0) {
-        pdf_set_font(pdf, save_font);
-        return e;
-    }
+    if (e < 0)
+        goto out;
 
     x += eanupc_dimensions[2].quiet_left * x_width;
     e = pdf_barcode_eanupc_aux(pdf, page, x, bar_y, x_width, bar_height,
                                colour, GUARD_NORMAL, &x);
-    if (e < 0) {
-        pdf_set_font(pdf, save_font);
-        return e;
-    }
+    if (e < 0)
+        goto out;
 
     char X[6];
     if (string[5] && memcmp(string + 6, "0000", 4) == 0 &&
@@ -3094,7 +4516,7 @@ static int pdf_add_barcode_upce(struct pdf_doc *pdf, struct pdf_object *page,
     } else if (string[4] && memcmp(string + 5, "00000", 5) == 0) {
         memcpy(X, string + 1, 4);
         X[4] = string[11];
-        X[5] = 4;
+        X[5] = '4';
     } else if ('0' <= string[3] && string[3] <= '2' &&
                memcmp(string + 4, "0000", 4) == 0) {
         X[0] = string[1];
@@ -3108,47 +4530,202 @@ static int pdf_add_barcode_upce(struct pdf_doc *pdf, struct pdf_object *page,
         memcpy(X, string + 1, 3);
         X[3] = string[9];
         X[4] = string[10];
-        X[5] = 3;
+        X[5] = '3';
     } else {
-        pdf_set_font(pdf, save_font);
-        return pdf_set_err(pdf, -EINVAL, "Invalid UPCE string format");
+        e = pdf_set_err(pdf, -EINVAL, "Invalid UPCE string format");
+        goto out;
     }
 
     for (int i = 0; i != 6; i++) {
         text[0] = X[i];
         e = pdf_add_text_wrap(pdf, page, text, font, x, y, 0, colour,
                               7 * x_width, PDF_ALIGN_CENTER, NULL);
-        if (e < 0) {
-            pdf_set_font(pdf, save_font);
-            return e;
-        }
+        if (e < 0)
+            goto out;
 
         int set = (set_upce_encoding[string[11] - '0'] & 1 << i) ? 1 : 0;
         e = pdf_barcode_eanupc_ch(pdf, page, x, bar_y, x_width, bar_height,
                                   colour, X[i], set, &x);
-        if (e < 0) {
-            pdf_set_font(pdf, save_font);
-            return e;
-        }
+        if (e < 0)
+            goto out;
     }
 
     e = pdf_barcode_eanupc_aux(pdf, page, x, bar_y, x_width, bar_height,
                                colour, GUARD_SPECIAL, &x);
-    if (e < 0) {
-        pdf_set_font(pdf, save_font);
-        return e;
-    }
+    if (e < 0)
+        goto out;
 
     text[0] = string[11];
     x += eanupc_dimensions[0].quiet_right * x_width -
          604.0f * font * 4.0f / 7.0f / (14.0f * 72.0f);
     e = pdf_add_text(pdf, page, text, font * 4.0f / 7.0f, x, y, colour);
-    if (e < 0) {
-        pdf_set_font(pdf, save_font);
-        return e;
-    }
+out:
+    pdf->current_font = save_font;
+    return e < 0 ? e : 0;
+}
 
-    pdf_set_font(pdf, save_font);
+/* QR code generation: byte mode & error correction level 'L' only,
+ * versions 1-5 only (chosen from the string length, max 106 bytes).
+ * These are all single Reed-Solomon block formats, and the mask pattern
+ * is fixed at 0, which decodes fine everywhere but skips the
+ * optimal-mask scoring described by the specification.
+ */
+#define QR_MAX_MODULES 37                                /* version 5 */
+static const uint8_t qr_ndata[] = {19, 34, 55, 80, 108}; /* data codewords */
+static const uint8_t qr_necc[] = {7, 10, 15, 20, 26};    /* ecc codewords */
+
+/* GF(2^8) multiplication, modulo the QR polynomial x^8+x^4+x^3+x^2+1 */
+static uint8_t qr_gf_mul(uint8_t a, uint8_t b)
+{
+    uint8_t r = 0;
+
+    for (; b; b >>= 1, a = (uint8_t)((a << 1) ^ ((a & 0x80) ? 0x1d : 0)))
+        if (b & 1)
+            r ^= a;
+    return r;
+}
+
+/* Store the necc Reed-Solomon codewords for data into ecc */
+static void qr_reed_solomon(const uint8_t *data, int ndata, uint8_t *ecc,
+                            int necc)
+{
+    uint8_t gen[26] = {0}; /* generator polynomial (x-1)(x-a)(x-a^2)... */
+    uint8_t root = 1;
+
+    gen[necc - 1] = 1;
+    for (int i = 0; i < necc; i++, root = qr_gf_mul(root, 2))
+        for (int j = 0; j < necc; j++)
+            gen[j] =
+                qr_gf_mul(gen[j], root) ^ (j + 1 < necc ? gen[j + 1] : 0);
+
+    memset(ecc, 0, necc);
+    for (int i = 0; i < ndata; i++) { /* polynomial division remainder */
+        uint8_t factor = data[i] ^ ecc[0];
+        memmove(ecc, &ecc[1], necc - 1);
+        ecc[necc - 1] = 0;
+        for (int j = 0; j < necc; j++)
+            ecc[j] ^= qr_gf_mul(gen[j], factor);
+    }
+}
+
+static int qr_dist(int dx, int dy) /* Chebyshev distance */
+{
+    return abs(dx) > abs(dy) ? abs(dx) : abs(dy);
+}
+
+/* The fixed pattern for module x,y (0 => data, 2 => light, 3 => dark) */
+static uint8_t qr_pattern(int m, int x, int y)
+{
+    int a = qr_dist(x - m + 7, y - m + 7);
+
+    for (int k = 0; k < 3; k++) { /* finder patterns & separators */
+        int d = qr_dist(x - (k == 1 ? m - 4 : 3), y - (k == 2 ? m - 4 : 3));
+        if (d <= 4)
+            return d == 2 || d == 4 ? 2 : 3;
+    }
+    if (m > 21 && a <= 2) /* alignment pattern (versions 2+) */
+        return a == 1 ? 2 : 3;
+    if (x == 6 || y == 6) /* timing patterns */
+        return 2 | (~(x + y) & 1);
+    return 0;
+}
+
+/* Build the QR module grid: bit 0 of each entry is the module colour
+ * (1 => dark), bit 1 marks the fixed patterns */
+static void qr_build(const char *s, int len, int ver,
+                     uint8_t grid[QR_MAX_MODULES][QR_MAX_MODULES])
+{
+    /* Codewords for up to a version 5 code, followed by permanently
+     * zero bytes that supply the 4-bit terminator and the final
+     * (unused) remainder bits */
+    uint8_t cw[135] = {0};
+    int m = 17 + 4 * ver;
+    int ndata = qr_ndata[ver - 1];
+    int pos = 0;
+
+    /* Data codewords - the 4-bit mode marker and 8-bit length make
+     * byte mode conveniently nibble aligned */
+    cw[0] = 0x40 | (len >> 4);
+    cw[1] = (uint8_t)(len << 4);
+    for (int i = 0; i < len; i++) {
+        uint8_t c = (uint8_t)s[i];
+        cw[i + 1] |= c >> 4;
+        cw[i + 2] = (uint8_t)(c << 4);
+    }
+    for (int i = len + 2; i < ndata; i++) /* alternating pad bytes */
+        cw[i] = (i - len) & 1 ? 0x11 : 0xec;
+    qr_reed_solomon(cw, ndata, &cw[ndata], qr_necc[ver - 1]);
+
+    for (int y = 0; y < m; y++)
+        for (int x = 0; x < m; x++)
+            grid[y][x] = qr_pattern(m, x, y);
+
+    /* Two copies of the format information (precomputed for level 'L',
+     * mask 0), and the fixed dark module */
+    for (int i = 0; i < 15; i++) {
+        uint8_t bit = 2 | ((0x77c4 >> i) & 1);
+        if (i < 8) { /* stepping over the timing patterns */
+            grid[i + (i > 5)][8] = bit;
+            grid[8][m - 1 - i] = bit;
+        } else {
+            grid[8][14 - i + (i == 8)] = bit;
+            grid[m - 15 + i][8] = bit;
+        }
+    }
+    grid[m - 8][8] = 3;
+
+    /* Place the data bits in the up/down zig-zag pattern, applying
+     * mask pattern 0 */
+    for (int right = m - 1; right >= 1; right -= 2) {
+        if (right == 6)
+            right = 5;
+        for (int vert = 0; vert < m; vert++)
+            for (int j = 0; j < 2; j++) {
+                int x = right - j;
+                int y = ((right + 1) & 2) ? vert : m - 1 - vert;
+                if (!grid[y][x]) {
+                    grid[y][x] =
+                        ((cw[pos / 8] >> (7 - pos % 8)) ^ ~(x + y)) & 1;
+                    pos++;
+                }
+            }
+    }
+}
+
+static int pdf_add_barcode_qr(struct pdf_doc *pdf, struct pdf_object *page,
+                              float x, float y, float size,
+                              const char *string, uint32_t colour)
+{
+    uint8_t grid[QR_MAX_MODULES][QR_MAX_MODULES];
+    size_t len = strlen(string);
+    int ver, m;
+    float scale;
+
+    for (ver = 1; ver <= 5; ver++)
+        if (len + 2 <= qr_ndata[ver - 1])
+            break;
+    if (ver > 5)
+        return pdf_set_err(pdf, -EINVAL, "QR code too long (max 106 bytes)");
+    m = 17 + 4 * ver;
+    scale = size / (m + 8); /* 4 modules of quiet zone on each side */
+    if (scale <= 0)
+        return pdf_set_err(pdf, -EINVAL, "Insufficient size to draw QR");
+
+    qr_build(string, (int)len, ver, grid);
+
+    /* Draw runs of adjacent dark modules as single rectangles */
+    for (int gy = 0; gy < m; gy++)
+        for (int gx = 0, run; gx < m; gx += run + 1) {
+            for (run = 0; gx + run < m && (grid[gy][gx + run] & 1); run++)
+                ;
+            if (run) {
+                int e = pdf_add_filled_rectangle(
+                    pdf, page, x + (gx + 4) * scale, y + (m + 3 - gy) * scale,
+                    run * scale, scale, 0, colour, PDF_TRANSPARENT);
+                if (e < 0)
+                    return e;
+            }
+        }
     return 0;
 }
 
@@ -3177,86 +4754,72 @@ int pdf_add_barcode(struct pdf_doc *pdf, struct pdf_object *page, int code,
     case PDF_BARCODE_UPCE:
         return pdf_add_barcode_upce(pdf, page, x, y, width, height, string,
                                     colour);
+    case PDF_BARCODE_QR:
+        return pdf_add_barcode_qr(
+            pdf, page, x, y, width < height ? width : height, string, colour);
     default:
         return pdf_set_err(pdf, -EINVAL, "Invalid barcode code %d", code);
     }
 }
 
-static pdf_object *pdf_add_raw_grayscale8(struct pdf_doc *pdf,
-                                          const uint8_t *data, uint32_t width,
-                                          uint32_t height)
-{
-    struct pdf_object *obj;
-    size_t len;
-    const char *endstream = ">\r\nendstream\r\n";
-    struct dstr str = INIT_DSTR;
-    size_t data_len = (size_t)width * (size_t)height;
-
-    dstr_printf(&str,
-                "<<\r\n"
-                "  /Type /XObject\r\n"
-                "  /Name /Image%d\r\n"
-                "  /Subtype /Image\r\n"
-                "  /ColorSpace /DeviceGray\r\n"
-                "  /Height %d\r\n"
-                "  /Width %d\r\n"
-                "  /BitsPerComponent 8\r\n"
-                "  /Length %zu\r\n"
-                ">>stream\r\n",
-                flexarray_size(&pdf->objects), height, width, data_len + 1);
-
-    len = dstr_len(&str) + data_len + strlen(endstream) + 1;
-    if (dstr_ensure(&str, len) < 0) {
-        dstr_free(&str);
-        pdf_set_err(pdf, -ENOMEM,
-                    "Unable to allocate %zu bytes memory for image", len);
-        return NULL;
-    }
-    dstr_append_data(&str, data, data_len);
-    dstr_append(&str, endstream);
-
-    obj = pdf_add_object(pdf, OBJ_image);
-    if (!obj) {
-        dstr_free(&str);
-        return NULL;
-    }
-    obj->stream.stream = str;
-
-    return obj;
-}
-
-static struct pdf_object *pdf_add_raw_rgb24(struct pdf_doc *pdf,
+/* Add an uncompressed image stream: 1 component => 8-bit grayscale,
+ * 3 components => 24-bit RGB */
+static struct pdf_object *pdf_add_raw_image(struct pdf_doc *pdf,
                                             const uint8_t *data,
-                                            uint32_t width, uint32_t height)
+                                            uint32_t width, uint32_t height,
+                                            int ncomponents)
 {
     struct pdf_object *obj;
     size_t len;
     const char *endstream = ">\r\nendstream\r\n";
     struct dstr str = INIT_DSTR;
-    size_t data_len = (size_t)width * (size_t)height * 3;
+    size_t data_len;
+
+    if (width == 0 || height == 0 || ncomponents <= 0 ||
+        (size_t)width > (SIZE_MAX / 4) / (size_t)ncomponents / height) {
+        pdf_set_err(pdf, -EINVAL, "Invalid image dimensions: %ux%u", width,
+                    height);
+        return NULL;
+    }
+    data_len = (size_t)width * (size_t)height * (size_t)ncomponents;
+
+    /* RLE encode the pixel data */
+    uint8_t *enc_data = (uint8_t *)malloc(PDF_RLE_MAX_LEN(data_len));
+    if (!enc_data) {
+        pdf_set_err(pdf, -ENOMEM,
+                    "Unable to allocate memory for RLE encoding");
+        return NULL;
+    }
+    size_t enc_len = pdf_rle_encode(data, data_len, enc_data);
 
     dstr_printf(&str,
                 "<<\r\n"
                 "  /Type /XObject\r\n"
                 "  /Name /Image%d\r\n"
                 "  /Subtype /Image\r\n"
-                "  /ColorSpace /DeviceRGB\r\n"
+                "  /ColorSpace %s\r\n"
                 "  /Height %d\r\n"
                 "  /Width %d\r\n"
                 "  /BitsPerComponent 8\r\n"
+                "  /Filter /RunLengthDecode\r\n"
                 "  /Length %zu\r\n"
                 ">>stream\r\n",
-                flexarray_size(&pdf->objects), height, width, data_len + 1);
+                flexarray_size(&pdf->objects),
+                ncomponents == 1 ? "/DeviceGray" : "/DeviceRGB", height,
+                width, enc_len + 1);
 
-    len = dstr_len(&str) + data_len + strlen(endstream) + 1;
+    len = dstr_len(&str) + enc_len + strlen(endstream) + 1;
     if (dstr_ensure(&str, len) < 0) {
         dstr_free(&str);
+        free(enc_data);
         pdf_set_err(pdf, -ENOMEM,
                     "Unable to allocate %zu bytes memory for image", len);
         return NULL;
     }
-    dstr_append_data(&str, data, data_len);
+    dstr_append_data(&str, enc_data, enc_len);
     dstr_append(&str, endstream);
+
+    free(enc_data);
 
     obj = pdf_add_object(pdf, OBJ_image);
     if (!obj) {
@@ -3333,7 +4896,11 @@ pdf_add_raw_jpeg_data(struct pdf_doc *pdf, const struct pdf_img_info *info,
                 "  /Length %zu\r\n"
                 ">>stream\r\n",
                 flexarray_size(&pdf->objects),
-                (info->jpeg.ncolours == 1) ? "/DeviceGray" : "/DeviceRGB",
+                /* CMYK JPEGs are conventionally stored inverted */
+                info->jpeg.ncolours == 1 ? "/DeviceGray"
+                : info->jpeg.ncolours == 4
+                    ? "/DeviceCMYK /Decode [1 0 1 0 1 0 1 0]"
+                    : "/DeviceRGB",
                 info->width, info->height, len);
     dstr_append_data(&obj->stream.stream, jpeg_data, len);
 
@@ -3415,86 +4982,95 @@ static int pdf_add_image(struct pdf_doc *pdf, struct pdf_object *page,
     return ret;
 }
 
-// Works like fgets, except it's for a fixed in-memory buffer of data
-static size_t dgets(const uint8_t *data, size_t *pos, size_t len, char *line,
-                    size_t line_len)
+// Reads a non-negative ASCII integer from a fixed in-memory buffer of data,
+// skipping whitespace & '#' comments. Returns -1 on invalid data, or if the
+// value exceeds maxval. With maxval == 1 each digit is a value of its own,
+// since PBM bitmap data need not be whitespace separated.
+static int dgetv(const uint8_t *data, size_t *pos, size_t len, int maxval)
 {
-    size_t line_pos = 0;
+    int val = -1;
 
-    if (*pos >= len)
-        return 0;
-
-    while ((*pos) < len) {
-        if (line_pos < line_len) {
-            // Reject non-ascii data
-            if (data[*pos] & 0x80) {
-                return 0;
+    while (*pos < len) {
+        uint8_t c = data[*pos];
+        if (c == '#') { // Skip comment to the end of the line
+            while (*pos < len && data[*pos] != '\n')
+                (*pos)++;
+        } else if (c >= '0' && c <= '9') {
+            val = (val > 0 ? val : 0) * 10 + (c - '0');
+            if (val > maxval)
+                return -1;
+            if (maxval == 1) {
+                (*pos)++;
+                return val;
             }
-            line[line_pos] = data[*pos];
-            line_pos++;
-        }
-        if (data[*pos] == '\n') {
-            (*pos)++;
-            break;
+        } else if (isspace(c)) {
+            if (val >= 0)
+                return val;
+        } else {
+            return -1;
         }
         (*pos)++;
     }
 
-    if (line_pos < line_len) {
-        line[line_pos] = '\0';
-    }
-
-    return *pos;
+    return val;
 }
 
 static int parse_ppm_header(struct pdf_img_info *info, const uint8_t *data,
                             size_t length, char *err_msg,
                             size_t err_msg_length)
 {
-    char line[1024];
-    memset(line, '\0', sizeof(line));
-    size_t pos = 0;
+    size_t pos = 2;
+    // Map the magic number (P1...P6) to its color space
+    static const int color_spaces[] = {
+        PPM_ASCII_BITMAP,  PPM_ASCII_COLOR_GRAY,  PPM_ASCII_COLOR_RGB,
+        PPM_BINARY_BITMAP, PPM_BINARY_COLOR_GRAY, PPM_BINARY_COLOR_RGB,
+    };
 
-    // Load the PPM file
-    if (!dgets(data, &pos, length, line, sizeof(line) - 1)) {
+    if (length < 3 || data[0] != 'P' || !isspace(data[2])) {
         snprintf(err_msg, err_msg_length, "Invalid PPM file");
         return -EINVAL;
     }
 
-    // Determine number of color channels (Also, we only support binary ppms)
-    int ncolors;
-    if (strncmp(line, "P6", 2) == 0) {
-        info->ppm.color_space = PPM_BINARY_COLOR_RGB;
-        ncolors = 3;
-    } else if (strncmp(line, "P5", 2) == 0) {
-        info->ppm.color_space = PPM_BINARY_COLOR_GRAY;
-        ncolors = 1;
-    } else {
-        snprintf(err_msg, err_msg_length,
-                 "Only binary PPM files (grayscale, RGB) supported");
+    // Bounds check the index itself, rather than the byte it came from, so
+    // that it is evidently within the table
+    const unsigned int magic = (unsigned int)data[1] - '1';
+    if (magic >= ARRAY_SIZE(color_spaces)) {
+        snprintf(err_msg, err_msg_length, "Invalid PPM file");
+        return -EINVAL;
+    }
+    const int color_space = color_spaces[magic];
+    const bool is_bitmap =
+        color_space == PPM_ASCII_BITMAP || color_space == PPM_BINARY_BITMAP;
+    const int ncolors = (color_space == PPM_ASCII_COLOR_RGB ||
+                         color_space == PPM_BINARY_COLOR_RGB)
+                            ? 3
+                            : 1;
+    info->ppm.color_space = color_space;
+
+    // The header values are separated by any whitespace & comments
+    const int width = dgetv(data, &pos, length, MAX_IMAGE_WIDTH);
+    const int height = dgetv(data, &pos, length, MAX_IMAGE_HEIGHT);
+    if (width <= 0 || height <= 0) {
+        snprintf(err_msg, err_msg_length, "Invalid PPM width/height");
+        return -EINVAL;
+    }
+    info->width = width;
+    info->height = height;
+
+    // Bitmaps have no maxval; everything else must be 8-bit or less
+    if (!is_bitmap && dgetv(data, &pos, length, 255) <= 0) {
+        snprintf(err_msg, err_msg_length, "Unsupported PPM maxval");
         return -EINVAL;
     }
 
-    // Skip comments before header
-    do {
-        if (!dgets(data, &pos, length, line, sizeof(line) - 1)) {
-            snprintf(err_msg, err_msg_length, "Unable to find PPM header");
-            return -EINVAL;
-        }
-    } while (line[0] == '#');
-
-    // Read image dimensions
-    if (sscanf(line, "%u %u\n", &(info->width), &(info->height)) != 2) {
-        snprintf(err_msg, err_msg_length, "Unable to find PPM size");
-        return -EINVAL;
-    }
-    if (info->width > MAX_IMAGE_WIDTH || info->height > MAX_IMAGE_HEIGHT) {
-        snprintf(err_msg, err_msg_length, "Invalid width/height: %ux%u",
-                 info->width, info->height);
-        return -EINVAL;
-    }
-    info->ppm.size = (size_t)(info->width * info->height * ncolors);
-    info->ppm.data_begin_pos = pos;
+    // For the ascii formats this is the number of values, each of which
+    // takes at least one byte of input
+    if (color_space == PPM_BINARY_BITMAP)
+        info->ppm.size = (size_t)((info->width + 7) / 8) * info->height;
+    else
+        info->ppm.size = (size_t)info->width * info->height * ncolors;
+    // A single whitespace character ends the header
+    info->ppm.data_begin_pos = pos + 1;
 
     return 0;
 }
@@ -3505,44 +5081,98 @@ static int pdf_add_ppm_data(struct pdf_doc *pdf, struct pdf_object *page,
                             const struct pdf_img_info *info,
                             const uint8_t *ppm_data, size_t len)
 {
-    char line[1024];
     // We start reading at the position delivered by parse_ppm_header,
-    // since we already parsed the header of the file there.
+    // since we already parsed & validated the header of the file there.
     size_t pos = info->ppm.data_begin_pos;
+    int ncolors = 1;
+    int maxval = 0;
+    bool binary = false, bitmap = false;
 
-    /* Skip over the byte-size line */
-    if (!dgets(ppm_data, &pos, len, line, sizeof(line) - 1))
-        return pdf_set_err(pdf, -EINVAL, "No byte-size line in PPM file");
-
-    /* Try and limit the memory usage to sane images */
-    if (info->width > MAX_IMAGE_WIDTH || info->height > MAX_IMAGE_HEIGHT) {
-        return pdf_set_err(pdf, -EINVAL,
-                           "Invalid width/height in PPM file: %ux%u",
+    if (info->width == 0 || info->width > MAX_IMAGE_WIDTH ||
+        info->height == 0 || info->height > MAX_IMAGE_HEIGHT)
+        return pdf_set_err(pdf, -EINVAL, "Invalid PPM width/height: %ux%u",
                            info->width, info->height);
-    }
-
-    if (info->ppm.size > len - pos) {
+    if (pos > len || info->ppm.size > len - pos)
         return pdf_set_err(pdf, -EINVAL, "Insufficient image data available");
-    }
+
+    // The maxval is the last header value, one character before the data
+    for (size_t p = pos - 1, mul = 1;
+         p > 2 && mul <= 100 && isdigit(ppm_data[p - 1]); p--, mul *= 10)
+        maxval += (ppm_data[p - 1] - '0') * (int)mul;
 
     switch (info->ppm.color_space) {
     case PPM_BINARY_COLOR_GRAY:
-        return pdf_add_grayscale8(pdf, page, x, y, display_width,
-                                  display_height, &ppm_data[pos], info->width,
-                                  info->height);
+        binary = true;
         break;
 
     case PPM_BINARY_COLOR_RGB:
-        return pdf_add_rgb24(pdf, page, x, y, display_width, display_height,
-                             &ppm_data[pos], info->width, info->height);
+        binary = true;
+        ncolors = 3;
+        break;
+
+    case PPM_ASCII_COLOR_RGB:
+        ncolors = 3;
+        break;
+
+    case PPM_ASCII_COLOR_GRAY:
+        break;
+
+    case PPM_ASCII_BITMAP:
+    case PPM_BINARY_BITMAP:
+        bitmap = true;
+        maxval = 1;
         break;
 
     default:
         return pdf_set_err(pdf, -EINVAL,
                            "Invalid color space in ppm file: %i",
                            info->ppm.color_space);
-        break;
     }
+
+    if (maxval < 1 || maxval > 255)
+        return pdf_set_err(pdf, -EINVAL, "Unsupported PPM maxval");
+
+    // Decode into an 8-bit buffer, scaling the values up to 0...255
+    int ret = 0;
+    size_t count = (size_t)info->width * info->height * ncolors;
+    uint8_t *buf = (uint8_t *)malloc(count);
+    if (!buf)
+        return pdf_set_err(pdf, -ENOMEM,
+                           "Unable to allocate PPM decode buffer");
+
+    if (info->ppm.color_space == PPM_BINARY_BITMAP) {
+        // Rows are packed 8 pixels to the byte; a set bit indicates black
+        size_t stride = (info->width + 7) / 8;
+        for (uint32_t j = 0; j < info->height; j++)
+            for (uint32_t i = 0; i < info->width; i++)
+                buf[(size_t)j * info->width + i] =
+                    (ppm_data[pos + j * stride + i / 8] & (0x80 >> (i % 8)))
+                        ? 0x00
+                        : 0xff;
+    } else {
+        for (size_t i = 0; i < count && ret == 0; i++) {
+            int val = binary ? ppm_data[pos + i]
+                             : dgetv(ppm_data, &pos, len, maxval);
+            if (val < 0 || val > maxval)
+                ret = pdf_set_err(pdf, -EINVAL, "Invalid data in PPM file");
+            else // In bitmaps, 1 indicates black
+                buf[i] = bitmap ? (val ? 0x00 : 0xff)
+                                : (uint8_t)(val * 255 / maxval);
+        }
+    }
+
+    if (ret == 0) {
+        if (ncolors == 3)
+            ret =
+                pdf_add_rgb24(pdf, page, x, y, display_width, display_height,
+                              buf, info->width, info->height);
+        else
+            ret = pdf_add_grayscale8(pdf, page, x, y, display_width,
+                                     display_height, buf, info->width,
+                                     info->height);
+    }
+    free(buf);
+    return ret;
 }
 
 static int parse_jpeg_header(struct pdf_img_info *info, const uint8_t *data,
@@ -3580,7 +5210,8 @@ static int parse_jpeg_header(struct pdf_img_info *info, const uint8_t *data,
 
 static int pdf_add_jpeg_data(struct pdf_doc *pdf, struct pdf_object *page,
                              float x, float y, float display_width,
-                             float display_height, struct pdf_img_info *info,
+                             float display_height,
+                             const struct pdf_img_info *info,
                              const uint8_t *jpeg_data, size_t len)
 {
     struct pdf_object *obj;
@@ -3602,7 +5233,7 @@ int pdf_add_rgb24(struct pdf_doc *pdf, struct pdf_object *page, float x,
 {
     struct pdf_object *obj;
 
-    obj = pdf_add_raw_rgb24(pdf, data, width, height);
+    obj = pdf_add_raw_image(pdf, data, width, height, 3);
     if (!obj)
         return pdf->errval;
 
@@ -3619,7 +5250,7 @@ int pdf_add_grayscale8(struct pdf_doc *pdf, struct pdf_object *page, float x,
 {
     struct pdf_object *obj;
 
-    obj = pdf_add_raw_grayscale8(pdf, data, width, height);
+    obj = pdf_add_raw_image(pdf, data, width, height, 1);
     if (!obj)
         return pdf->errval;
 
@@ -3668,6 +5299,10 @@ static int parse_png_header(struct pdf_img_info *info, const uint8_t *data,
         }
         if (header->bitDepth == 0) {
             snprintf(err_msg, err_msg_length, "PNG file has zero bit depth");
+            return -EINVAL;
+        }
+        if (header->interlace != 0) {
+            snprintf(err_msg, err_msg_length, "Interlaced PNG unsupported");
             return -EINVAL;
         }
         // ensure the width and height values have the proper byte order
@@ -3803,9 +5438,13 @@ static int pdf_add_png_data(struct pdf_doc *pdf, struct pdf_object *page,
             }
         } else if (strncmp(chunk->type, png_chunk_data, 4) == 0) {
             if (chunk_length > 0 && chunk_length < png_data_length - pos) {
+                if (chunk_length > png_data_length - png_data_total_length) {
+                    pdf_set_err(pdf, -EINVAL,
+                                "PNG data chunks exceed file size");
+                    goto free_buffers;
+                }
                 uint8_t *data = (uint8_t *)realloc(
                     png_data_temp, png_data_total_length + chunk_length);
-                // (uint8_t *)realloc(info.data, info.length + chunk_length);
                 if (!data) {
                     pdf_set_err(pdf, -ENOMEM, "No memory for PNG data");
                     goto free_buffers;
@@ -3972,7 +5611,6 @@ static int pdf_add_bmp_data(struct pdf_doc *pdf, struct pdf_object *page,
 {
     const struct bmp_header *header = &info->bmp;
     uint8_t *bmp_data = NULL;
-    uint8_t row_padding;
     uint32_t bpp;
     size_t data_len;
     int retval;
@@ -4001,47 +5639,26 @@ static int pdf_add_bmp_data(struct pdf_doc *pdf, struct pdf_object *page,
                            header->biBitCount);
     bpp = header->biBitCount / 8;
     /* BMP rows are 4-bytes padded! */
-    row_padding = (width * bpp) & 3;
+    uint32_t stride = (width * bpp + 3) & ~3;
     data_len = (size_t)width * (size_t)height * 3;
 
     if (header->bfOffBits >= len)
         return pdf_set_err(pdf, -EINVAL, "Invalid BMP image offset");
 
-    if (len - header->bfOffBits <
-        (size_t)height * (width + row_padding) * bpp)
+    if (len - header->bfOffBits < (size_t)height * stride)
         return pdf_set_err(pdf, -EINVAL, "Wrong BMP image size");
 
-    if (bpp == 3) {
-        /* 24 bits: change R and B colors */
-        bmp_data = (uint8_t *)malloc(data_len);
-        if (!bmp_data)
-            return pdf_set_err(pdf, -ENOMEM,
-                               "Insufficient memory for bitmap");
-        for (uint32_t pos = 0; pos < width * height; pos++) {
-            uint32_t src_pos =
-                header->bfOffBits + 3 * (pos + (pos / width) * row_padding);
+    /* Convert BGR(A) pixels to packed RGB, dropping any alpha/padding */
+    bmp_data = (uint8_t *)malloc(data_len);
+    if (!bmp_data)
+        return pdf_set_err(pdf, -ENOMEM, "Insufficient memory for bitmap");
+    for (uint32_t pos = 0; pos < width * height; pos++) {
+        uint32_t src_pos =
+            header->bfOffBits + (pos / width) * stride + (pos % width) * bpp;
 
-            bmp_data[pos * 3] = data[src_pos + 2];
-            bmp_data[pos * 3 + 1] = data[src_pos + 1];
-            bmp_data[pos * 3 + 2] = data[src_pos];
-        }
-    } else if (bpp == 4) {
-        /* 32 bits: change R and B colors, remove key color */
-        int offs = 0;
-        bmp_data = (uint8_t *)malloc(data_len);
-        if (!bmp_data)
-            return pdf_set_err(pdf, -ENOMEM,
-                               "Insufficient memory for bitmap");
-
-        for (uint32_t pos = 0; pos < width * height * 4; pos += 4) {
-            bmp_data[offs] = data[header->bfOffBits + pos + 2];
-            bmp_data[offs + 1] = data[header->bfOffBits + pos + 1];
-            bmp_data[offs + 2] = data[header->bfOffBits + pos];
-            offs += 3;
-        }
-    } else {
-        return pdf_set_err(pdf, -EINVAL, "Unsupported BMP bitdepth: %d",
-                           header->biBitCount);
+        bmp_data[pos * 3] = data[src_pos + 2];
+        bmp_data[pos * 3 + 1] = data[src_pos + 1];
+        bmp_data[pos * 3 + 2] = data[src_pos];
     }
     if (header->biHeight >= 0) {
         // BMP has vertically mirrored representation of lines, so swap them
@@ -4079,11 +5696,8 @@ static int determine_image_format(const uint8_t *data, size_t length)
     if (length >= sizeof(jpeg_signature) &&
         memcmp(data, jpeg_signature, sizeof(jpeg_signature)) == 0)
         return IMAGE_JPG;
-    if (length >= sizeof(ppm_signature) &&
-        memcmp(data, ppm_signature, sizeof(ppm_signature)) == 0)
-        return IMAGE_PPM;
-    if (length >= sizeof(pgm_signature) &&
-        memcmp(data, pgm_signature, sizeof(pgm_signature)) == 0)
+    // PBM/PGM/PPM (netpbm) magic numbers P1 through P6
+    if (length >= 2 && data[0] == 'P' && data[1] >= '1' && data[1] <= '6')
         return IMAGE_PPM;
 
     return IMAGE_UNKNOWN;
@@ -4127,7 +5741,7 @@ int pdf_add_image_data(struct pdf_doc *pdf, struct pdf_object *page, float x,
     int ret = pdf_parse_image_header(&info, data, len, pdf->errstr,
                                      sizeof(pdf->errstr));
     if (ret)
-        return ret;
+        return pdf->errval = ret;
 
     // Try and determine which image format it is based on the content
     switch (info.image_format) {
@@ -4168,4 +5782,27 @@ int pdf_add_image_file(struct pdf_doc *pdf, struct pdf_object *page, float x,
                              data, len);
     free(data);
     return ret;
+}
+
+int pdf_save_encrypted(struct pdf_doc *pdf, const char *filename,
+                       const char *password)
+{
+    FILE *fp;
+    int e;
+
+    if (filename == NULL)
+        fp = stdout;
+    else if ((fp = fopen(filename, "wb")) == NULL)
+        return pdf_set_err(pdf, -errno, "Unable to open '%s': %s", filename,
+                           strerror(errno));
+
+    e = pdf_save_file_encrypted(pdf, fp, password);
+
+    if (fp != stdout) {
+        if (fclose(fp) != 0)
+            return pdf_set_err(pdf, -errno, "Unable to close '%s': %s",
+                               filename, strerror(errno));
+    }
+
+    return e;
 }

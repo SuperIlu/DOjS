@@ -30,10 +30,9 @@ SOFTWARE.
 #include "DOjS.h"
 #include "util.h"
 #include "zipfile.h"
+#include "mmsynth.h"
 
 #include "MicroModSynth/src/synth.h"
-
-void init_mmsynth(js_State *J);
 
 typedef enum { WAVE_SAWTOOTH, WAVE_SINE, WAVE_SQUARE, WAVE_TRIANGLE, WAVE_FALLING, WAVE_EXP_DECAY } wave_t;
 
@@ -44,14 +43,14 @@ typedef enum { WAVE_SAWTOOTH, WAVE_SINE, WAVE_SQUARE, WAVE_TRIANGLE, WAVE_FALLIN
 
 // get voice (starting @ 1)
 #define MM_GET_VOICE()                                \
-    mmsynth_t *ov = js_touserdata(J, 0, TAG_MMSYNTH); \
+    mmsynth_t* ov = js_touserdata(J, 0, TAG_MMSYNTH); \
     int32_t v = js_touint32(J, 1);                    \
     if (v < 1 || v > ov->synth->synth_voices) {       \
         js_error(J, "Illegal voice %ld", v);          \
         return;                                       \
     }                                                 \
     v--;                                              \
-    SynthVoice_t *voice = &ov->synth->synthVoices[v];
+    SynthVoice_t* voice = &ov->synth->synthVoices[v];
 
 // get voice and node (both starting @ 1)
 #define MM_GET_VOICE_AND_NODE()             \
@@ -62,17 +61,17 @@ typedef enum { WAVE_SAWTOOTH, WAVE_SINE, WAVE_SQUARE, WAVE_TRIANGLE, WAVE_FALLIN
         return;                             \
     }                                       \
     n--;                                    \
-    SynthNode_t *node = &voice->nodes[n];
+    SynthNode_t* node = &voice->nodes[n];
 
 /************
 ** structs **
 ************/
 //! userdata definition
 typedef struct {
-    AUDIOSTREAM *stream;
+    AUDIOSTREAM* stream;
     size_t buffer_size;
     uint32_t samplerate;
-    Synth_t *synth;
+    Synth_t* synth;
 } mmsynth_t;
 
 /*********************
@@ -90,7 +89,7 @@ typedef struct {
  *
  * @return true if all went well,
  */
-static bool mmsynth_GetValueOrNode(js_State *J, int idx, SynthVoice_t *voice, q15_t *valPtr, q15_t **out) {
+static bool mmsynth_GetValueOrNode(js_State* J, int idx, SynthVoice_t* voice, q15_t* valPtr, q15_t** out) {
     if (js_isnull(J, idx)) {
         *out = NULL;
         return true;
@@ -123,7 +122,7 @@ static bool mmsynth_GetValueOrNode(js_State *J, int idx, SynthVoice_t *voice, q1
  *
  * @param ov the mmsynth_t with the ressources to free.
  */
-static void mmsynth_cleanup(mmsynth_t *ov) {
+static void mmsynth_cleanup(mmsynth_t* ov) {
     if (ov->stream) {
         stop_audio_stream(ov->stream);
         ov->stream = NULL;
@@ -135,8 +134,8 @@ static void mmsynth_cleanup(mmsynth_t *ov) {
  *
  * @param J VM state.
  */
-static void mmsynth_Finalize(js_State *J, void *data) {
-    mmsynth_t *ov = (mmsynth_t *)data;
+static void mmsynth_Finalize(js_State* J, void* data) {
+    mmsynth_t* ov = (mmsynth_t*)data;
     mmsynth_cleanup(ov);
     free(ov);
 }
@@ -147,10 +146,10 @@ static void mmsynth_Finalize(js_State *J, void *data) {
  *
  * @param J VM state.
  */
-static void new_mmsynth(js_State *J) {
+static void new_mmsynth(js_State* J) {
     NEW_OBJECT_PREP(J);
 
-    mmsynth_t *ov = calloc(1, sizeof(mmsynth_t));
+    mmsynth_t* ov = calloc(1, sizeof(mmsynth_t));
     if (!ov) {
         JS_ENOMEM(J);
         return;
@@ -247,8 +246,8 @@ static void new_mmsynth(js_State *J) {
  *
  * @param J VM state.
  */
-static void mmsynth_Close(js_State *J) {
-    mmsynth_t *ov = js_touserdata(J, 0, TAG_MMSYNTH);
+static void mmsynth_Close(js_State* J) {
+    mmsynth_t* ov = js_touserdata(J, 0, TAG_MMSYNTH);
     mmsynth_cleanup(ov);
 }
 
@@ -258,7 +257,7 @@ static void mmsynth_Close(js_State *J) {
  *
  * @param J VM state.
  */
-static void mmsynth_IsNodeDefined(js_State *J) {
+static void mmsynth_IsNodeDefined(js_State* J) {
     MM_GET_VOICE_AND_NODE();
 
     js_pushboolean(J, node->type != SYNTH_NODE_NONE);
@@ -270,11 +269,11 @@ static void mmsynth_IsNodeDefined(js_State *J) {
  *
  * @param J VM state.
  */
-static void mmsynth_EnvelopeNode(js_State *J) {
+static void mmsynth_EnvelopeNode(js_State* J) {
     MM_GET_VOICE_AND_NODE();
 
     // get gain
-    q15_t *gain;
+    q15_t* gain;
     if (!mmsynth_GetValueOrNode(J, 3, voice, &node->gainVal, &gain)) {
         return;
     }
@@ -293,17 +292,17 @@ static void mmsynth_EnvelopeNode(js_State *J) {
  *
  * @param J VM state.
  */
-static void mmsynth_OscillatorNode(js_State *J) {
+static void mmsynth_OscillatorNode(js_State* J) {
     MM_GET_VOICE_AND_NODE();
 
     // get gain
-    q15_t *gain;
+    q15_t* gain;
     if (!mmsynth_GetValueOrNode(J, 3, voice, &node->gainVal, &gain)) {
         return;
     }
 
     // get phase increment
-    q15_t *phaseIncrement;
+    q15_t* phaseIncrement;
     if (!mmsynth_GetValueOrNode(J, 4, voice, &node->osc.phaseIncrementVal, &phaseIncrement)) {
         return;
     }
@@ -312,7 +311,7 @@ static void mmsynth_OscillatorNode(js_State *J) {
     }
 
     // get detune
-    q15_t *detune;
+    q15_t* detune;
     if (!mmsynth_GetValueOrNode(J, 5, voice, &node->osc.detuneVal, &detune)) {
         return;
     }
@@ -353,17 +352,17 @@ static void mmsynth_OscillatorNode(js_State *J) {
  *
  * @param J VM state.
  */
-static void mmsynth_FilterLpNode(js_State *J) {
+static void mmsynth_FilterLpNode(js_State* J) {
     MM_GET_VOICE_AND_NODE();
 
     // get gain
-    q15_t *gain;
+    q15_t* gain;
     if (!mmsynth_GetValueOrNode(J, 3, voice, &node->gainVal, &gain)) {
         return;
     }
 
     // get input
-    q15_t *input;
+    q15_t* input;
     if (!mmsynth_GetValueOrNode(J, 4, voice, &node->filter.inputVal, &input)) {
         return;
     }
@@ -377,17 +376,17 @@ static void mmsynth_FilterLpNode(js_State *J) {
  *
  * @param J VM state.
  */
-static void mmsynth_FilterHpNode(js_State *J) {
+static void mmsynth_FilterHpNode(js_State* J) {
     MM_GET_VOICE_AND_NODE();
 
     // get gain
-    q15_t *gain;
+    q15_t* gain;
     if (!mmsynth_GetValueOrNode(J, 3, voice, &node->gainVal, &gain)) {
         return;
     }
 
     // get input
-    q15_t *input;
+    q15_t* input;
     if (!mmsynth_GetValueOrNode(J, 4, voice, &node->filter.inputVal, &input)) {
         return;
     }
@@ -401,29 +400,29 @@ static void mmsynth_FilterHpNode(js_State *J) {
  *
  * @param J VM state.
  */
-static void mmsynth_MixerNode(js_State *J) {
+static void mmsynth_MixerNode(js_State* J) {
     MM_GET_VOICE_AND_NODE();
 
     // get gain
-    q15_t *gain;
+    q15_t* gain;
     if (!mmsynth_GetValueOrNode(J, 3, voice, &node->gainVal, &gain)) {
         return;
     }
 
     // get input1
-    q15_t *input1;
+    q15_t* input1;
     if (!mmsynth_GetValueOrNode(J, 4, voice, &node->mixer.inputsVals[0], &input1)) {
         return;
     }
 
     // get input2
-    q15_t *input2;
+    q15_t* input2;
     if (!mmsynth_GetValueOrNode(J, 5, voice, &node->mixer.inputsVals[1], &input2)) {
         return;
     }
 
     // get input3
-    q15_t *input3;
+    q15_t* input3;
     if (!mmsynth_GetValueOrNode(J, 6, voice, &node->mixer.inputsVals[2], &input3)) {
         return;
     }
@@ -437,7 +436,7 @@ static void mmsynth_MixerNode(js_State *J) {
  *
  * @param J VM state.
  */
-static void mmsynth_HzToPhase(js_State *J) {
+static void mmsynth_HzToPhase(js_State* J) {
     q15_t in = js_toint16(J, 1);
     q15_t out = SYNTH_HZ_TO_PHASE(in);
 
@@ -450,7 +449,7 @@ static void mmsynth_HzToPhase(js_State *J) {
  *
  * @param J VM state.
  */
-static void mmsynth_NoteOn(js_State *J) {
+static void mmsynth_NoteOn(js_State* J) {
     MM_GET_VOICE();
     synthVoiceNoteOn(voice, js_toint16(J, 2));
 }
@@ -461,7 +460,7 @@ static void mmsynth_NoteOn(js_State *J) {
  *
  * @param J VM state.
  */
-static void mmsynth_NoteOff(js_State *J) {
+static void mmsynth_NoteOff(js_State* J) {
     MM_GET_VOICE();
     synthVoiceNoteOff(voice);
 }
@@ -472,10 +471,10 @@ static void mmsynth_NoteOff(js_State *J) {
  *
  * @param J VM state.
  */
-static void mmsynth_Play(js_State *J) {
-    mmsynth_t *ov = js_touserdata(J, 0, TAG_MMSYNTH);
+static void mmsynth_Play(js_State* J) {
+    mmsynth_t* ov = js_touserdata(J, 0, TAG_MMSYNTH);
 
-    short *mem_chunk = get_audio_stream_buffer(ov->stream);
+    short* mem_chunk = get_audio_stream_buffer(ov->stream);
     if (mem_chunk != NULL) {
         int idx = 0;
         for (int i = 0; i < ov->buffer_size; i++) {
@@ -486,7 +485,7 @@ static void mmsynth_Play(js_State *J) {
     }
 }
 
-static bool mmsynth_NodeOrValue(js_State *J, SynthVoice_t *voice, q15_t *data, q15_t *val_addr) {
+static bool mmsynth_NodeOrValue(js_State* J, SynthVoice_t* voice, q15_t* data, q15_t* val_addr) {
     if (data == NULL) {
         // NULL pointer --> push null
         js_pushnull(J);
@@ -509,7 +508,7 @@ static bool mmsynth_NodeOrValue(js_State *J, SynthVoice_t *voice, q15_t *data, q
     }
 }
 
-static void mmsynth_ReturnNode(js_State *J, SynthVoice_t *voice, SynthNode_t *node, const char *name) {
+static void mmsynth_ReturnNode(js_State* J, SynthVoice_t* voice, SynthNode_t* node, const char* name) {
     js_newobject(J);
 
     js_pushstring(J, name);
@@ -525,7 +524,8 @@ static void mmsynth_ReturnNode(js_State *J, SynthVoice_t *voice, SynthNode_t *no
  *
  * @param J VM state.
  */
-static void mmsynth_GetNode(js_State *J) {
+static void mmsynth_GetNode(js_State* J) {
+    int wavegen;
     MM_GET_VOICE_AND_NODE();
 
     switch (node->type) {
@@ -537,7 +537,6 @@ static void mmsynth_GetNode(js_State *J) {
             }
             break;
         case SYNTH_NODE_OSCILLATOR:
-            int wavegen;
             if (node->osc.wavegen == sawtoothWave) {
                 wavegen = WAVE_SAWTOOTH;
             } else if (node->osc.wavegen == sineWave) {
@@ -633,7 +632,7 @@ static void mmsynth_GetNode(js_State *J) {
  *
  * @param J VM state.
  */
-void init_mmsynth(js_State *J) {
+void init_mmsynth(js_State* J) {
     LOGF("%s\n", __PRETTY_FUNCTION__);
 
     js_newobject(J);

@@ -34,8 +34,6 @@ SOFTWARE.
 #include "socket.h"
 #include "zipfile.h"
 #include "jsi.h"
-#include "jsparse.h"
-#include "jscompile.h"
 
 #if LINUX == 1
 #if WINDOWS != 1

@@ -1,4 +1,6 @@
 # DOjS
+![DOjS logo](/images/Ilu_Logos_Color_DOjS400x.png)
+
 ## A DOS JavaScript Canvas with sound.
 [DOjS](https://github.com/SuperIlu/DOjS) is a JavaScript programming environment for systems running MS-DOS, [FreeDOS](http://freedos.org/) or any DOS based Windows (like 95, 98, ME). There are experimental ports for Linux and Win32 (Windows 98 or never) as well.
 It features an integrated editor, graphics & sound output, mouse/keyboard/joystick input and more (see below).
@@ -45,6 +47,7 @@ DOjS was only possible due to the work of these people/projects:
   * [libsmacker](https://libsmacker.sourceforge.net/) for SMK file playback.
   * [libexif](https://github.com/libexif/libexif) for EXIF tag reading.
   * [cRSID](https://github.com/dashodanger/libcRSID) for C64 SID playback
+  * [MMSynth](https://github.com/simap/MicroModSynth) as a synthesizer
 
 ## Contact
 You can find me on [Mastodon](https://mastodon.social/@dec_hl) in [DOjS Matrix](https://matrix.to/#/#dojs:tchncs.de) or in the [DOjS Discord](https://discord.gg/J7MUTap9fM) if you want...

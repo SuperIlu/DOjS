@@ -8,26 +8,27 @@
 TMP=/tmp/FDOS
 
 THIRDPARTY	= 3rdparty
-MUJS		= $(THIRDPARTY)/mujs-1.0.5
-ALLEGRO		= $(THIRDPARTY)/allegro-4.2.2-xc-master
+MUJS		= $(THIRDPARTY)/mujs-1.3.11
+ALLEGRO		= $(THIRDPARTY)/DOSlegro
 DZCOMMDIR	= $(THIRDPARTY)/dzcomm
 WATT32		= $(THIRDPARTY)/Watt-32
-ZLIB		= $(THIRDPARTY)/zlib-1.3.1
-KUBAZIP		= $(THIRDPARTY)/zip-0.3.5
+ZLIB		= $(THIRDPARTY)/zlib-1.3.2
+KUBAZIP		= $(THIRDPARTY)/zip-0.3.16
 ALPNG		= $(THIRDPARTY)/alpng13
-CURL_SRC	= $(THIRDPARTY)/curl-8.17.0
+CURL_SRC	= $(THIRDPARTY)/curl-8.24.0
 CURL_BIN	= $(THIRDPARTY)/curl-djgpp
 MESA3		= $(THIRDPARTY)/MesaFX-3.4-master
 BZIP2		= $(THIRDPARTY)/bzip2-1.0.8
 INI			= $(THIRDPARTY)/ini-20220806/src
-MBEDTLS		= $(THIRDPARTY)/mbedtls-3.6.5
+MBEDTLS		= $(THIRDPARTY)/mbedtls-3.6.8
 WEBP		= $(THIRDPARTY)/libwebp-1.6.0
-TIFF		= $(THIRDPARTY)/tiff-4.7.1
-EXIF		= $(THIRDPARTY)/libexif-0.6.25
-JASPER_SRC	= $(THIRDPARTY)/jasper-4.2.8
+TIFF		= $(THIRDPARTY)/tiff-4.7.2
+EXIF		= $(THIRDPARTY)/libexif-0.6.26
+JASPER_SRC	= $(THIRDPARTY)/jasper-4.2.9
 JASPER_BIN	= $(THIRDPARTY)/jasper-djgpp
-JPEG		= $(THIRDPARTY)/jpeg-9f
+JPEG		= $(THIRDPARTY)/jpeg-10
 SMACKER		= $(THIRDPARTY)/libsmacker-1.1.1
+CPUID		= $(THIRDPARTY)/libcpuid-0.8.2
 
 GLIDE		= glide3x
 GLIDESDK	= $(GLIDE)/v1
@@ -37,7 +38,6 @@ JSDOC_TEMPLATES ?= $(shell npm root)/better-docs $(shell npm root -g)/better-doc
 
 LIB_DZCOMM	= $(DZCOMMDIR)/lib/djgpp/libdzcom.a
 LIB_MUJS	= $(MUJS)/build/release/libmujs.a
-LIB_ALLEGRO	= $(ALLEGRO)/lib/djgpp/liballeg.a
 LIB_WATT	= $(WATT32)/lib/libwatt.a
 LIB_Z		= $(ZLIB)/libz.a
 LIB_ALPNG	= $(ALPNG)/libalpng.a
@@ -51,6 +51,7 @@ LIB_EXIF 	= $(EXIF)/libexif/.libs/libexif.a
 LIB_JASPER 	= $(JASPER_BIN)/src/libjasper/libjasper.a
 LIB_JPEG 	= $(JPEG)/libjpeg.a
 LIB_SMACKER	= $(SMACKER)/libsmacker.a
+LIB_CPUID	= $(CPUID)/libcpuid/.libs/libcpuid.a
 
 # compiler
 CDEF     = -DGC_BEFORE_MALLOC -DLFB_3DFX -DEDI_FAST #-DDEBUG_ENABLED # -DMEMDEBUG 
@@ -71,7 +72,7 @@ INCLUDES = \
 	-I$(realpath $(CURL_SRC))/include \
 	-I$(realpath $(WEBP))/src \
 	-I$(realpath $(TIFF))/libtiff \
-	-I$(realpath $(EXIF)) \
+	-I$(realpath $(CPUID))/libcpuid \
 	-I$(realpath $(JASPER_SRC))/src/libjasper/include \
 	-I$(realpath $(JASPER_BIN))/src/libjasper/include \
 	-I$(realpath $(JPEG)) \
@@ -81,7 +82,7 @@ INCLUDES = \
 LIBS     = -lalleg -lmujs -lm -lemu -lglide3i -ldzcom -lz -lwatt 
 LDFLAGS  = -s \
 	-L$(MUJS)/build/release \
-	-L$(ALLEGRO)/lib/djgpp \
+	-L$(ALLEGRO)/lib/ \
 	-L$(GLIDE)/v1/lib \
 	-L$(DZCOMMDIR)/lib/djgpp \
 	-L$(WATT32)/lib \
@@ -178,7 +179,7 @@ DXE_DIRS := $(wildcard plugins/*.dxelib)
 
 all: dojs $(DXE_DIRS) JSBOOT.ZIP
 
-dojs: init libmujs liballegro dzcomm libwatt32 libsmacker libz alpng libcurl mesa3 libwebp libtiff libexif libjasper libjpeg texus.exe fntconv.exe $(EXE)
+dojs: init libmujs dzcomm libwatt32 libsmacker libz alpng libcurl mesa3 libwebp libtiff libexif libcpuid libjasper libjpeg texus.exe fntconv.exe $(EXE)
 
 mesa3: $(LIB_MESA)
 $(LIB_MESA):
@@ -220,10 +221,6 @@ libmujs: $(LIB_MUJS)
 $(LIB_MUJS):
 	$(MAKE) $(MPARA) -C $(MUJS) build/release/libmujs.a
 
-liballegro: $(LIB_ALLEGRO)
-$(LIB_ALLEGRO):
-	cd $(ALLEGRO) && $(SHPRG) ./xmake.sh lib
-
 libwatt32: $(LIB_WATT)
 $(LIB_WATT):
 	DJ_PREFIX=$(dir $(shell which $(CC))) $(MAKE) $(MPARA) -C $(WATT32)/src -f djgpp.mak
@@ -244,6 +241,14 @@ libexif: $(LIB_EXIF)
 $(LIB_EXIF): $(EXIF)/Makefile
 	$(MAKE) $(MPARA) -C $(EXIF)
 
+configure_cpuid: $(CPUID)/Makefile
+$(CPUID)/Makefile:
+	(cd $(CPUID) && HOST=$(CROSS) CFLAGS="$(CFLAGS)" LDFLAGS="" LIBS="" $(SHPRG) ./djgpp-config.sh)
+
+libcpuid: $(LIB_CPUID)
+$(LIB_CPUID): $(CPUID)/Makefile
+	$(MAKE) $(MPARA) -C $(CPUID)
+
 libjasper: $(LIB_JASPER)
 $(LIB_JASPER):
 	(cd $(JASPER_SRC) && $(SHPRG) ./cmake-djgpp.sh)
@@ -252,7 +257,7 @@ libjpeg: $(LIB_JPEG)
 $(LIB_JPEG):
 	$(MAKE) $(MPARA) -C $(JPEG) -f makefile.dj libjpeg.a
 
-$(EXE): $(PARTS) init libmujs liballegro dzcomm libwatt32 libz alpng libcurl mesa3 libtiff libjasper libjpeg
+$(EXE): $(PARTS) init libmujs dzcomm libwatt32 libz alpng libcurl mesa3 libtiff libjasper libjpeg
 	$(CC) $(LDFLAGS) -o $@ $(PARTS) $(LIBS)
 
 $(BUILDDIR)/%.o: src/%.c Makefile
@@ -267,7 +272,7 @@ $(BUILDDIR)/zip/src/%.o: $(KUBAZIP)/src/%.c Makefile
 $(BUILDDIR)/ini/%.o: $(INI)/%.c Makefile
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(DXE_DIRS): init libmujs liballegro dzcomm libwatt32 libz alpng libcurl libtiff libexif libjasper libjpeg mesa3
+$(DXE_DIRS): init libmujs dzcomm libwatt32 libz alpng libcurl libtiff libexif libjasper libjpeg mesa3
 	$(MAKE) -C $@
 
 $(DXE_EXPORTS): dxetemplate.txt $(MUJS)/mujs.h
@@ -321,7 +326,7 @@ clean:
 		$(MAKE) -C $$dir -f Makefile $@; \
 	done
 
-distclean: clean alclean jsclean dzclean wattclean zclean apclean mbedtlsclean curlclean dxeclean mesa3clean webpclean bzip2clean distclean_tiff distclean_exif jasperclean jpegclean
+distclean: clean jsclean dzclean wattclean zclean apclean mbedtlsclean curlclean dxeclean mesa3clean webpclean bzip2clean distclean_tiff distclean_exif distclean_cpuid jasperclean jpegclean
 	$(MAKE) -C $(TEXUS) clean
 	$(MAKE) -C $(FONTCONV) clean
 	$(RMPRG) -rf $(DOCDIR) TEST.TXT JSLOG.TXT synC.txt synJ.txt syn.txt *.DXE *.BMP *.PCX, *.TGA *.PNG TMP1.* TMP2.*
@@ -333,9 +338,6 @@ dzclean:
 
 jsclean:
 	$(MAKE) -C $(MUJS) clean
-
-alclean:
-	cd $(ALLEGRO) && $(SHPRG) ./xmake.sh clean
 
 wattclean:
 	$(MAKE) -C $(WATT32)/src -f djgpp.mak clean
@@ -385,6 +387,12 @@ exifclean:
 
 distclean_exif:
 	-(cd $(EXIF) && $(MAKE) distclean)
+
+cpuidclean:
+	$(MAKE) -C $(CPUID) clean
+
+distclean_cpuid:
+	-(cd $(CPUID) && $(MAKE) distclean)
 
 jasperclean:
 	$(RMPRG) -rf $(JASPER_BIN)

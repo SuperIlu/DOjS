@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="US-ASCII"?>
+<testcase>
+<info>
+<keywords>
+urlapi
+url
+libtest
+</keywords>
+</info>
+
+<client>
+<setenv>
+LC_ALL=C.UTF-8
+</setenv>
+<features>
+file
+https
+http
+pop3
+smtp
+imap
+dict
+ftp
+</features>
+<name>
+URL API
+</name>
+</client>
+
+<verify>
+<stdout>
+success
+</stdout>
+<limits>
+Allocations: 3750
+</limits>
+</verify>
+</testcase>

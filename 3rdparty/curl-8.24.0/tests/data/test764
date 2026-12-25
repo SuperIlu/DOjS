@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="US-ASCII"?>
+<testcase>
+<info>
+<keywords>
+HTTP
+HTTP GET
+-w
+%header
+</keywords>
+</info>
+
+<reply>
+<data nocheck="yes">
+HTTP/1.1 301 Redirect
+Date: Tue, 09 Nov 2010 14:49:00 GMT
+Server: test-server/fake
+Last-Modified: Tue, 13 Jun 2000 12:10:00 GMT
+ETag: "21025-dc7-39462498"
+Accept-Ranges: bytes
+This: one
+This: two
+Content-Length: 6
+Location: %TESTNUMBER0001
+Content-Type: text/html
+Funny-head: yesyes
+
+-foo-
+</data>
+<data1 nocheck="yes">
+HTTP/1.1 302 Redirect
+Location: %TESTNUMBER0002
+Content-Length: 0
+
+</data1>
+<data2 nocheck="yes">
+HTTP/1.1 200 Not a redirect
+Accept-Ranges: bytes
+This: three
+This: four
+Link: %LT/next%GT
+Content-Length: 6
+Funny-head: yesyes
+
+-foo-
+</data2>
+
+</reply>
+
+<client>
+<features>
+headers-api
+</features>
+<server>
+http
+</server>
+<name>
+-w with multiple header output across redirects
+</name>
+<command option="no-output">
+http://%HOSTIP:%HTTPPORT/%TESTNUMBER -L -w '%header{this:all:***}\nlink=[%header{link:all:***}]\nmissing=[%header{missing:all:***}]\n' -o %LOGDIR/%TESTNUMBER.out
+</command>
+</client>
+
+<verify>
+<stdout mode="text">
+one***two***three***four
+link=[%LT/next%GT]
+missing=[]
+</stdout>
+</verify>
+</testcase>
